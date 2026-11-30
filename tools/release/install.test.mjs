@@ -4,7 +4,7 @@
 // skipped.
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -163,4 +163,48 @@ test("the Windows command says so when the installer was closed or failed", (t) 
   const failed = install(standIn(3, 1));
   assert.notEqual(failed.status, 0);
   assert.match(failed.out, /The installer ended with code 3/);
+});
+
+test("the Mac command, cut short on its way through `curl ... | sh`, runs nothing", (t) => {
+  const script = readFileSync(join(root, "install.sh"), "utf8");
+  const file = manifestFile("0.5.4", all("0.5.4"));
+  const env = { ...process.env, SAGE_DRY_RUN: "1", SAGE_MANIFEST_FILE: file };
+  const piped = (input) => spawnSync("sh", [], { cwd: root, encoding: "utf8", env, input });
+  const whole = piped(script);
+  if (whole.error?.code === "ENOENT") return t.skip("no sh here");
+  assert.match(whole.stdout, /^Sage 0\.5\.4: /, whole.stderr);
+  // From the first line of `main` to the line before the one that calls it.
+  const lines = script.split("\n");
+  const first = lines.findIndex((line) => line.startsWith("main() {")) + 1;
+  const last = lines.lastIndexOf("main");
+  assert.ok(first > 0 && last > first, "install.sh no longer has `main() {` and a last `main`");
+  for (let cut = first; cut <= last; cut += 7) {
+    const run = piped(lines.slice(0, cut).join("\n") + "\n");
+    assert.equal(run.stdout, "", `cut after line ${cut}, it still ran:\n${run.stdout}`);
+  }
+});
+
+test("the Mac command, stopped half way through a replacement, puts the old Sage back", (t) => {
+  const script = readFileSync(join(root, "install.sh"), "utf8");
+  const cleanup = /^cleanup\(\) \{\n[\s\S]*?\n\}\n/m.exec(script)?.[0];
+  assert.ok(cleanup, "install.sh no longer has `cleanup() {`");
+  const dir = mkdtempSync(join(tmpdir(), "sage-install-")).replaceAll("\\", "/");
+  mkdirSync(join(dir, "work"));
+  mkdirSync(join(dir, "Apps", "Sage.app"), { recursive: true });
+  writeFileSync(join(dir, "Apps", "Sage.app", "version"), "old");
+  // The script's own steps up to the old Sage being set aside, then an end as Ctrl+C gives.
+  const steps = [
+    "set -eu",
+    `work="${dir}/work"; target="${dir}/Apps"; name="Sage.app"; old=""`,
+    cleanup,
+    "trap cleanup EXIT",
+    'mv "$target/$name" "$work/old.app"',
+    'old="$work/old.app"',
+    "exit 130",
+  ];
+  const run = spawnSync("sh", [], { encoding: "utf8", input: steps.join("\n") + "\n" });
+  if (run.error?.code === "ENOENT") return t.skip("no sh here");
+  assert.equal(run.status, 130, run.stderr);
+  assert.equal(readFileSync(join(dir, "Apps", "Sage.app", "version"), "utf8"), "old");
+  assert.equal(existsSync(join(dir, "work")), false, "the work folder was left behind");
 });
