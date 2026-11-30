@@ -202,21 +202,36 @@ export function AccountSwitcher() {
                       className={cn("size-4 shrink-0", a.id !== currentId && "invisible")}
                       aria-hidden
                     />
-                    <span className="min-w-0 flex-1 truncate">{a.name}</span>
-                    {role && <span className="text-xs text-muted-foreground">{roleLabel(role)}</span>}
-                    {status && (
-                      <span className={cn("text-xs first-letter:uppercase", ORG_TONE[status.status])}>
-                        {status.status_text}
+                    {/* The name keeps its row; what is wrong with the account is said below it.
+                        On one row, a long status left the name no room at all. */}
+                    <span className="flex min-w-0 flex-1 flex-col">
+                      <span className="flex items-center gap-2">
+                        <span className="min-w-0 flex-1 truncate">{a.name}</span>
+                        {role && (
+                          <span className="shrink-0 text-xs text-muted-foreground">
+                            {roleLabel(role)}
+                          </span>
+                        )}
+                        {count > 0 && (
+                          <span
+                            data-tone="needs"
+                            className="shrink-0 rounded-full bg-needs px-1.5 text-[10px] text-needs-foreground"
+                          >
+                            {count}
+                          </span>
+                        )}
                       </span>
-                    )}
-                    {count > 0 && (
-                      <span
-                        data-tone="needs"
-                        className="rounded-full bg-needs px-1.5 text-[10px] text-needs-foreground"
-                      >
-                        {count}
-                      </span>
-                    )}
+                      {status && (
+                        <span
+                          className={cn(
+                            "block text-xs first-letter:uppercase",
+                            ORG_TONE[status.status],
+                          )}
+                        >
+                          {status.status_text}
+                        </span>
+                      )}
+                    </span>
                   </button>
                   {a.id === currentId && workspaces.length > 1 && (
                     <div role="group" aria-label="Workspaces" className="flex flex-col gap-0.5 pl-4">
