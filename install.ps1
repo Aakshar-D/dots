@@ -75,24 +75,42 @@ try { & {
     Write-Host "Sage $($manifest.version): $url"
     if ($env:SAGE_DRY_RUN) { return }
 
-    $file = Join-Path $env:TEMP "Sage-$($manifest.version)-setup.exe"
-    $progress = $ProgressPreference
-    $ProgressPreference = 'SilentlyContinue'   # the progress bar slows the download many times over
-    try {
-        Invoke-WebRequest -UseBasicParsing -Uri $url -OutFile $file
-    } finally {
-        $ProgressPreference = $progress
+    # `SAGE_INSTALLER_FILE` is for the release's own check: a stand-in run in the installer's
+    # place, so that nothing is downloaded and nothing installed.
+    if ($env:SAGE_INSTALLER_FILE) {
+        $file = $env:SAGE_INSTALLER_FILE
+    } else {
+        $file = Join-Path $env:TEMP "Sage-$($manifest.version)-setup.exe"
+        $progress = $ProgressPreference
+        $ProgressPreference = 'SilentlyContinue'   # the progress bar slows the download many times over
+        try {
+            Invoke-WebRequest -UseBasicParsing -Uri $url -OutFile $file
+        } finally {
+            $ProgressPreference = $progress
+        }
     }
 
-    Write-Host 'Installing...'
     $arguments = @()
-    if ($env:SAGE_SILENT) { $arguments += '/S' }
-    if ($arguments.Count -gt 0) {
-        $installer = Start-Process -FilePath $file -ArgumentList $arguments -Wait -PassThru
+    if ($env:SAGE_SILENT) {
+        $arguments += '/S'
+        Write-Host 'Installing...'
     } else {
-        $installer = Start-Process -FilePath $file -Wait -PassThru
+        Write-Host 'The installer is open. Follow its steps; this window says when it is done.'
     }
+    if ($arguments.Count -gt 0) {
+        $installer = Start-Process -FilePath $file -ArgumentList $arguments -PassThru
+    } else {
+        $installer = Start-Process -FilePath $file -PassThru
+    }
+    # Waits for the installer alone. `Start-Process -Wait` also waits for every program the
+    # installer starts, and its last step opens Sage: this window then said nothing until Sage
+    # itself was closed. The handle is asked for now, or the exit code cannot be read later.
+    $null = $installer.Handle
+    $installer.WaitForExit()
     Remove-Item $file -ErrorAction SilentlyContinue
+    if ($installer.ExitCode -eq 1) {
+        throw 'The installer was closed before it finished, so Sage was not installed. Run this again to install it.'
+    }
     if ($installer.ExitCode -ne 0) {
         throw "The installer ended with code $($installer.ExitCode). Sage may not be installed."
     }
