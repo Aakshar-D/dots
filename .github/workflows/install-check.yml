@@ -30,3 +30,55 @@ jobs:
       # On a Mac, `install.sh` runs under the shell a Mac's Terminal gives it.
       - name: Run the install and release scripts' tests
         run: node --test tools/release/install.test.mjs tools/release/release.test.mjs
+
+  # The commands themselves, installing the newest release for real on a clean machine. This
+  # needs the network and a published release, which the tests above do not.
+  real-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      # Windows PowerShell, which is what a person's PC has. Without the installer's windows,
+      # since nobody is there to click through them.
+      - name: Install Sage with the Windows command
+        shell: powershell
+        env:
+          SAGE_SILENT: "1"
+        run: |
+          powershell -NoProfile -ExecutionPolicy Bypass -File install.ps1 | Tee-Object -FilePath out.txt
+          if ($LASTEXITCODE -ne 0) { throw "the command ended with $LASTEXITCODE" }
+          if (-not (Select-String -Path out.txt -Pattern 'Sage \S+ is installed' -Quiet)) {
+            throw 'the command did not say that Sage is installed'
+          }
+          $app = Get-ChildItem $env:LOCALAPPDATA -Filter dots-app.exe -Recurse -Depth 2 -ErrorAction SilentlyContinue |
+            Select-Object -First 1
+          if (-not $app) { throw 'Sage is not where the installer puts it' }
+          "installed: $($app.FullName) $($app.VersionInfo.ProductVersion)"
+
+  real-mac:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Install Sage with the Mac command
+        run: |
+          sh install.sh
+          test -d /Applications/Sage.app
+          # Fetched this way the app must not carry the mark that makes macOS ask about it.
+          if xattr /Applications/Sage.app | grep -q com.apple.quarantine; then
+            echo "the app is marked as downloaded from the internet"; exit 1
+          fi
+          sleep 10
+          pgrep -x dots-app || { echo "Sage did not stay open"; exit 1; }
+
+      - name: The command refuses while Sage is open, and replaces it once it is closed
+        run: |
+          if sh install.sh > out.txt 2>&1; then
+            cat out.txt; echo "installed over a running Sage"; exit 1
+          fi
+          cat out.txt
+          grep -q "Sage is running" out.txt
+          pkill -x dots-app
+          sleep 3
+          sh install.sh
+          test -d /Applications/Sage.app
