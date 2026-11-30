@@ -659,3 +659,15 @@ Until now a notice said only "Research needs your approval." and Sage rested. To
 - **The answer**: yes approves. No, or anything that is not a clear yes, approves nothing: the approval stays in the Inbox. It is not denied; "deny it" after waking Sage does that.
 - **The visible sign**: the stage opens as Sage starts to speak and shows the confirm card and the Yes and No options, so the microphone is never open without it. A click answers as a spoken word does.
 - Not built: questions asked aloud for several approvals in a row, a spoken deny from the notice, and reading a sol question aloud to be answered.
+
+#### Changed after an independent review, before release (2026-11-30)
+
+The review found no way to approve without a click or a spoken answer after the whole question, but it showed that the answer was too easy to give by accident. Changed:
+
+- **Only the word passes it.** Nobody woke Sage for this question, and the microphone opens at a moment the sol chooses. A plain "yes", "yeah" or "do it" may have been said to a person in the room or on a call. A step asked this way (`Pending::unprompted`) is passed only by the step's own word, "approve" or "approve it" (`quick::own_yes`), or by a click. A plain yes is answered once with "For this one I need the word approve. Say approve, or no."; a second one drops the step.
+- **The question says so.** It ends "Say approve to allow it, or no to leave it." in place of "Approve this request?", and its options are Approve and No. Neither it nor the line that asks again ends in words that pass the step (`no_end_of_an_unprompted_question_passes_it`).
+- **The step waits later.** `Mind::offer` only makes the question. `Mind::await_offer` makes the step wait, called under the bridge's lock as the question goes to the session. Before, the step waited while the mind was still looking, and a sentence heard in that moment could have been taken for its answer.
+- **A turn that began meanwhile is left alone.** When the question cannot be asked after all, nothing is lapsed at the mind: there is no step to drop, and the person's own turn goes on.
+- **A stale rest does not drop the step.** A rest the session reported from before the asking is ignored for the question (`Inner::unspoken`).
+- **Not said, it is still told of.** When the session does not say the question (`Unasked`), the service marks the approval as not told of (`Notices::unsaid`), and its plain notice is said at a later rest.
+- Accepted as it is: a target that only sounds like the wake phrase but is spelt otherwise can still cut the question short. The step is dropped, and nothing is approved.

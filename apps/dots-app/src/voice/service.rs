@@ -763,6 +763,14 @@ impl Service {
                         me.kick_notices();
                     }
                 }));
+                // An approval's question was not said: its notice is said at a later rest.
+                let me = self.me.clone();
+                bridge.on_unasked(Arc::new(move |approval_id| {
+                    if let Some(me) = me.upgrade() {
+                        me.notices().unsaid(approval_id);
+                        me.kick_notices();
+                    }
+                }));
                 // The mind handed a run to a sol: its end is told of.
                 let me = self.me.clone();
                 bridge.on_handed(Arc::new(move |run_id| {
@@ -1844,6 +1852,10 @@ impl MindPort for RuntimeMind {
 
     async fn offer(&self, approval_id: &str, view: &View) -> Option<dots_core::open_dot::Offer> {
         self.0.open_dot().offer(&self.0, approval_id, view).await
+    }
+
+    fn await_offer(&self, offer: &dots_core::open_dot::Offer, view: &View) -> bool {
+        self.0.open_dot().await_offer(offer, view)
     }
 }
 

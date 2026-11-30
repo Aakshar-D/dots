@@ -292,6 +292,9 @@ struct QuietMind {
     views: Mutex<Vec<View>>,
     /// The run its next turn says it handed to a sol.
     hands: Mutex<Option<String>>,
+    /// The approvals `offer` was asked about, and the question it answers each with.
+    offers: Mutex<Vec<String>>,
+    question: Mutex<Option<String>>,
 }
 
 #[async_trait]
@@ -312,6 +315,21 @@ impl MindPort for QuietMind {
         false
     }
     fn input_arrived(&self) {}
+    async fn offer(&self, approval_id: &str, _: &View) -> Option<dots_core::open_dot::Offer> {
+        self.offers.lock().unwrap().push(approval_id.to_string());
+        let question = self.question.lock().unwrap().clone()?;
+        Some(dots_core::open_dot::Offer {
+            question,
+            options: vec!["Approve".into(), "No".into()],
+            card: dots_core::open_dot::Card::List {
+                title: "the deed".into(),
+                lines: vec![],
+            },
+        })
+    }
+    fn await_offer(&self, _: &dots_core::open_dot::Offer, _: &View) -> bool {
+        true
+    }
 }
 
 #[derive(Default)]
@@ -1968,4 +1986,78 @@ async fn an_approval_that_cannot_be_asked_about_is_said_as_a_plain_notice() {
     session_in(&r, State::Idle).await;
     r.svc.need(research()).await;
     assert_eq!(noticed(&r.factory.session(0)), [RESEARCH_LINE]);
+}
+
+const RESEARCH_ASKS: &str =
+    "Research wants to use Bash on ls. Say approve to allow it, or no to leave it.";
+
+/// A rig at rest with spoken notices on, `research()`'s approval waiting, a mind that has
+/// the question for it, and "Ask me aloud about an approval" as `ask` says.
+async fn asking(ask: bool) -> Rig {
+    let r = rig(Mode::Normal).await;
+    *r.host.waiting.lock().unwrap() = research_waits();
+    *r.host.mind.question.lock().unwrap() = Some(RESEARCH_ASKS.into());
+    r.svc.enable(true).await.unwrap();
+    save(
+        &r,
+        Settings {
+            voice_notices: true,
+            voice_ask_approvals: ask,
+            ..on()
+        },
+    )
+    .await;
+    session_in(&r, State::Idle).await;
+    r
+}
+
+/// Whether the session was told to ask a question of no turn.
+fn asked_aloud(session: &FakeSession) -> Vec<String> {
+    session
+        .calls()
+        .into_iter()
+        .filter(|c| c.starts_with("ask "))
+        .collect()
+}
+
+/// With "Ask me aloud about an approval" off, the mind is never asked for a question: the
+/// plain notice is said, whatever the mind would have answered.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn with_asking_off_no_approval_is_asked_about() {
+    let r = asking(false).await;
+    r.svc.need(research()).await;
+    assert!(r.host.mind.offers.lock().unwrap().is_empty());
+    let session = r.factory.session(0);
+    assert_eq!(noticed(&session), [RESEARCH_LINE]);
+    assert!(asked_aloud(&session).is_empty());
+}
+
+/// With it on, the notice of an approval is the mind's question about it, and the plain
+/// notice is not said as well.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn with_asking_on_the_notice_is_the_question() {
+    let r = asking(true).await;
+    r.svc.need(research()).await;
+    assert_eq!(*r.host.mind.offers.lock().unwrap(), ["a1"]);
+    let session = r.factory.session(0);
+    assert_eq!(asked_aloud(&session), [format!("ask {RESEARCH_ASKS}")]);
+    assert!(noticed(&session).is_empty());
+}
+
+/// A private approval is never asked about: the mind is not asked, and the line that names
+/// nothing is said.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn with_asking_on_a_private_approval_is_not_asked_about() {
+    let r = asking(true).await;
+    r.svc
+        .need(Needs::Approval {
+            id: "a1".into(),
+            dot_name: "Research".into(),
+            private: true,
+        })
+        .await;
+    assert!(r.host.mind.offers.lock().unwrap().is_empty());
+    let session = r.factory.session(0);
+    assert!(asked_aloud(&session).is_empty());
+    assert_eq!(noticed(&session).len(), 1);
 }

@@ -2233,6 +2233,7 @@ fn waiting_on(t: &T, kind: Waiting) {
         retried: false,
         repeats: 0,
         words: String::new(),
+        unprompted: false,
     });
 }
 
@@ -3918,41 +3919,106 @@ fn a_result_with_a_secret_in_it_is_not_said() {
 
 // ---- an approval asked about with nobody having spoken (`Mind::offer`) -------------------
 
-/// The notice of an approval, asked aloud: the question "approve it" asks, made from the
-/// record with no model asked, waiting for the same yes.
-#[tokio::test]
-async fn an_approval_is_offered_with_its_own_question_and_a_yes_approves_it() {
-    let t = T::start().await;
+const OFFERED: &str =
+    "Research wants to use Bash on ls -la. Say approve to allow it, or no to leave it.";
+
+/// A dot with a waiting approval, and the mind asking about it of its own accord.
+async fn offered(t: &T) -> Approval {
     let dot = t.dot("Research").await;
     let approval = t.approval(&dot, "ls -la").await;
     let offer = t.mind.offer(&t.rt, &approval.id, &home()).await;
     let offer = offer.expect("an approval in view is offered");
-    assert_eq!(
-        offer.question,
-        "Research wants to use Bash on ls -la. Approve this request?"
-    );
-    assert_eq!(offer.options, yes_no());
+    assert_eq!(offer.question, OFFERED);
+    assert_eq!(offer.options, vec!["Approve".to_string(), "No".to_string()]);
     assert!(matches!(
         &offer.card,
         Card::Confirm { deed: Deed::Approve { approval_id, .. } } if approval_id == &approval.id
     ));
+    // The question alone makes nothing wait: the app says when it starts to ask.
+    assert!(!t.mind.pending());
+    assert!(t.mind.await_offer(&offer, &home()));
     assert!(t.mind.pending());
-    // Asking decides nothing.
     assert_eq!(t.status(&approval).await, ApprovalStatus::Pending);
-    let got = t.hear("yes").await;
+    approval
+}
+
+/// The notice of an approval, asked aloud: made from the record with no model asked, and
+/// passed by the step's own word.
+#[tokio::test]
+async fn an_offered_approval_is_approved_by_the_word_approve() {
+    for word in ["approve", "Approve it."] {
+        let t = T::start().await;
+        let approval = offered(&t).await;
+        let got = t.hear(word).await;
+        assert_eq!(dids(&got), vec!["Approved.".to_string()], "{word}: {got:?}");
+        assert_eq!(t.status(&approval).await, ApprovalStatus::Approved);
+        assert!(!t.mind.pending());
+        t.rt.shutdown();
+    }
+    // A click on the first option is the person's own hand: it passes too.
+    let t = T::start().await;
+    let approval = offered(&t).await;
+    let got = t.pick(0).await;
     assert_eq!(dids(&got), vec!["Approved.".to_string()], "{got:?}");
     assert_eq!(t.status(&approval).await, ApprovalStatus::Approved);
-    assert!(!t.mind.pending());
     t.rt.shutdown();
 }
 
-/// A no, like any answer that is not a clear yes, approves nothing.
+/// Nobody woke Sage for this question, so a plain yes may have been said to someone else in
+/// the room: it approves nothing. Sage asks once for the word, and a second plain yes drops
+/// the step.
+#[tokio::test]
+async fn a_plain_yes_does_not_approve_what_sage_asked_unprompted() {
+    for yes in [
+        "yes",
+        "yeah",
+        "yep",
+        "do it",
+        "go ahead",
+        "absolutely",
+        "confirm",
+    ] {
+        let t = T::start().await;
+        let approval = offered(&t).await;
+        let got = t.hear(yes).await;
+        assert!(dids(&got).is_empty(), "{yes}: {got:?}");
+        assert_eq!(said(&got), SAY_APPROVE);
+        assert_eq!(t.status(&approval).await, ApprovalStatus::Pending);
+        // Asked for the word: it still waits, and the word passes it.
+        assert!(t.mind.pending());
+        let got = t.hear("approve").await;
+        assert_eq!(dids(&got), vec!["Approved.".to_string()], "{yes}: {got:?}");
+        t.rt.shutdown();
+    }
+    let t = T::start().await;
+    let approval = offered(&t).await;
+    t.hear("yes").await;
+    let got = t.hear("yeah").await;
+    assert!(dids(&got).is_empty(), "{got:?}");
+    assert_eq!(said(&got), WONT);
+    assert!(!t.mind.pending());
+    assert_eq!(t.status(&approval).await, ApprovalStatus::Pending);
+    t.rt.shutdown();
+}
+
+/// Neither what Sage says to ask, nor what it says to ask again, ends in words that pass the
+/// step: a microphone that opens while their end still sounds approves nothing.
+#[test]
+fn no_end_of_an_unprompted_question_passes_it() {
+    for line in [OFFERED, OFFER_ASK, SAY_APPROVE] {
+        let words: Vec<&str> = line.split_whitespace().collect();
+        for from in 0..words.len() {
+            let end = words[from..].join(" ");
+            assert!(!quick::own_yes(&end, ConfirmKind::Approve), "{end}");
+        }
+    }
+}
+
+/// A no approves nothing and denies nothing.
 #[tokio::test]
 async fn an_offered_approval_is_left_pending_by_a_no() {
     let t = T::start().await;
-    let dot = t.dot("Research").await;
-    let approval = t.approval(&dot, "ls -la").await;
-    assert!(t.mind.offer(&t.rt, &approval.id, &home()).await.is_some());
+    let approval = offered(&t).await;
     let got = t.hear("no").await;
     assert!(dids(&got).is_empty(), "{got:?}");
     assert_eq!(t.status(&approval).await, ApprovalStatus::Pending);
@@ -3960,9 +4026,28 @@ async fn an_offered_approval_is_left_pending_by_a_no() {
     t.rt.shutdown();
 }
 
-/// Nothing is offered, and nothing waits, for an approval that could not be decided by
-/// voice in one question: a private one, one too long to say in full, one that is gone;
-/// nor while another step waits on the person.
+/// The step is of the account and workspace it was asked in: answered from another, it is
+/// dropped and approves nothing.
+#[tokio::test]
+async fn an_offered_approval_is_not_answered_from_another_workspace() {
+    let t = T::start().await;
+    let approval = offered(&t).await;
+    let elsewhere = View {
+        workspace: "another".into(),
+        ..home()
+    };
+    // The words go on as a turn of their own, which the model answers.
+    t.fake.push(says("There is nothing to approve here."));
+    let got = t.hear_in("approve", &elsewhere).await;
+    assert!(dids(&got).is_empty(), "{got:?}");
+    assert_eq!(t.status(&approval).await, ApprovalStatus::Pending);
+    assert!(!t.mind.pending());
+    t.rt.shutdown();
+}
+
+/// Nothing is offered for an approval that could not be decided by voice in one question: a
+/// private one, one too long to say in full, one that is gone; nor while another step waits
+/// on the person, and then nothing is made to wait either.
 #[tokio::test]
 async fn only_an_approval_that_can_be_said_in_full_is_offered() {
     let t = T::start().await;
@@ -3976,10 +4061,13 @@ async fn only_an_approval_that_can_be_said_in_full_is_offered() {
 
     let first = t.approval(&dot, "ls -la").await;
     let second = t.approval(&dot, "git status").await;
-    assert!(t.mind.offer(&t.rt, &first.id, &home()).await.is_some());
-    // The first still waits; a second question would make its yes unclear.
+    let one = t.mind.offer(&t.rt, &first.id, &home()).await.unwrap();
+    let two = t.mind.offer(&t.rt, &second.id, &home()).await.unwrap();
+    assert!(t.mind.await_offer(&one, &home()));
+    // The first waits: a second question would make its answer unclear.
+    assert!(!t.mind.await_offer(&two, &home()));
     assert_eq!(t.mind.offer(&t.rt, &second.id, &home()).await, None);
-    let got = t.hear("yes").await;
+    let got = t.hear("approve").await;
     assert_eq!(dids(&got), vec!["Approved.".to_string()], "{got:?}");
     assert_eq!(t.status(&first).await, ApprovalStatus::Approved);
     assert_eq!(t.status(&second).await, ApprovalStatus::Pending);

@@ -200,6 +200,13 @@ const NOT_SENT: &str = "Okay, not sent.";
 const NOT_CREATED: &str = "Okay, not created.";
 const NOTHING_WAITING: &str = "There's nothing waiting on a yes or no.";
 const CLEAR_YES: &str = "I need a clear yes for that. Say yes, or no.";
+/// Said once when a plain yes answers a question Sage asked of its own accord. It ends in a
+/// no, never in the word that passes the step: a microphone that opens on its last words
+/// approves nothing.
+const SAY_APPROVE: &str = "For this one I need the word approve. Say approve, or no.";
+/// How a question Sage asks of its own accord ends, in place of "Approve this request?": it
+/// names the one word that passes it. Its last words pass no step.
+const OFFER_ASK: &str = "Say approve to allow it, or no to leave it.";
 const NOTHING_SAID: &str = "I haven't said anything yet.";
 const NO_CLI: &str =
     "I can't think right now: the Claude CLI isn't set up. Open Settings to fix it.";
@@ -306,6 +313,10 @@ struct Pending {
     /// The words said in the turn that asked it, before its question: "say that again" says
     /// these and the question, never an older reply.
     words: String,
+    /// Sage asked it of its own accord (`Mind::await_offer`), with nobody having woken it. A
+    /// plain yes may then have been said to someone else, so only the step's own word
+    /// ("approve") or a click passes it.
+    unprompted: bool,
 }
 
 /// How the person answered a step Dots asked a yes on.
@@ -721,19 +732,16 @@ impl Mind {
             .is_some_and(|p| !self.timed_out(p))
     }
 
-    /// Asks about an approval that just arrived, without the person having spoken: the step
-    /// "approve it" would ask, made from the record and waiting for the same yes. The app
-    /// says the question aloud and listens for the answer (the spoken notice of an approval,
-    /// when the person chose to be asked).
+    /// The question to ask about an approval that just arrived, with nobody having spoken:
+    /// what "approve it" would ask, made from the record with no model asked, ending in the
+    /// one word that passes it. Nothing waits yet: `await_offer` makes the step wait, once
+    /// the app is about to say the question (the spoken notice of an approval, when the
+    /// person chose to be asked).
     ///
-    /// `None`, and nothing waits, unless all of this holds: the approval is in this view's
-    /// picture (so it is pending, not private, and of this account and workspace); what it
-    /// asks can be said in full (a long or cut target, or none, is read on screen, and a yes
-    /// is never asked on what was not heard); and nothing else waits on the person.
-    ///
-    /// The yes is checked as any other: against a fresh picture, by `confirmed`. A
-    /// conversation that ended by time is forgotten first, as the next turn would forget it,
-    /// so that the answering turn does not forget the step with it.
+    /// `None` unless all of this holds: the approval is in this view's picture (so it is
+    /// pending, not private, and of this account and workspace); what it asks can be said in
+    /// full (a long or cut target, or none, is read on screen, and a yes is never asked on
+    /// what was not heard); and nothing else waits on the person.
     pub async fn offer(&self, rt: &Runtime, approval_id: &str, view: &View) -> Option<Offer> {
         let picture = Picture::take(rt, view).await.ok()?;
         let line = picture.approvals.iter().find(|a| a.id == approval_id)?;
@@ -748,9 +756,32 @@ impl Mind {
         else {
             return None;
         };
+        if lock(&self.state).pending.is_some() {
+            return None;
+        }
+        let wants = question.strip_suffix(act::APPROVE_THIS)?.trim_end();
+        Some(Offer {
+            question: format!("{wants} {OFFER_ASK}"),
+            options: vec!["Approve".into(), "No".into()],
+            card: Card::Confirm { deed },
+        })
+    }
+
+    /// Makes the step of `offer` wait on the person; `false`, and nothing waits, when
+    /// something else waits already. Called with no await before it, at the moment the app
+    /// starts to say the question, so that no turn can find the step before then.
+    ///
+    /// The step is one Sage asked of its own accord: only its own word ("approve") or a
+    /// click passes it, and the deed is checked as any other, against a fresh picture
+    /// (`confirmed`). A conversation that ended by time is forgotten first, as the next turn
+    /// would forget it, so that the answering turn does not forget the step with it.
+    pub fn await_offer(&self, offer: &Offer, view: &View) -> bool {
+        let Card::Confirm { deed } = &offer.card else {
+            return false;
+        };
         let mut s = lock(&self.state);
         if s.pending.is_some() {
-            return None;
+            return false;
         }
         let now = Instant::now();
         if s.last_heard
@@ -762,7 +793,7 @@ impl Mind {
         s.pending = Some(Pending {
             kind: Waiting::Confirm {
                 deed: deed.clone(),
-                question: question.clone(),
+                question: offer.question.clone(),
             },
             account: view.account.clone(),
             workspace: view.workspace.clone(),
@@ -771,12 +802,9 @@ impl Mind {
             retried: false,
             repeats: 0,
             words: String::new(),
+            unprompted: true,
         });
-        Some(Offer {
-            question,
-            options: yes_no(),
-            card: Card::Confirm { deed },
-        })
+        true
     }
 
     /// Not answered within the pending limit, or asked first `MAX_WAITS` limits ago.
@@ -962,6 +990,7 @@ impl Mind {
                 retried: false,
                 repeats: 0,
                 words: lock(&o.words).trim().to_string(),
+                unprompted: false,
             });
         }
     }
@@ -1276,6 +1305,17 @@ impl Mind {
             let answer = match (clicked, quick.clone()) {
                 (true, Some(Quick::Pick(0))) => Answer::Yes,
                 (true, Some(Quick::Pick(_))) => Answer::No,
+                // Asked with nobody having woken Sage, a plain yes may have been said to
+                // someone else: only the step's own word passes, and a plain yes is asked
+                // once for that word.
+                (false, _) if w.unprompted && quick::own_yes(&heard, kind) => Answer::Yes,
+                (false, _) if w.unprompted && firm_yes(&heard, kind) => {
+                    if w.retried {
+                        Answer::GiveUp
+                    } else {
+                        Answer::Unclear
+                    }
+                }
                 (false, _) if firm_yes(&heard, kind) => Answer::Yes,
                 (false, Some(Quick::No)) => Answer::No,
                 (false, _) if firm_for_another(&heard, kind) => Answer::Other,
@@ -1314,7 +1354,8 @@ impl Mind {
                 // Asked once more; a second unclear yes drops the step.
                 Answer::Unclear => {
                     self.retry(o);
-                    self.finish(o, &heard, CLEAR_YES, Then::Ask);
+                    let again = if w.unprompted { SAY_APPROVE } else { CLEAR_YES };
+                    self.finish(o, &heard, again, Then::Ask);
                     return "unclear yes";
                 }
                 // Anything else drops the step; the words go on as a new turn.

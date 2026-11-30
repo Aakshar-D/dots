@@ -142,7 +142,7 @@ pub struct Settings {
     /// Open Dot says notices (a question waiting, a run that ended) aloud while it is idle.
     pub voice_notices: bool,
     /// The notice of an approval is its question, said aloud, and the answer is listened
-    /// for: "Research wants to use Bash on git status. Approve this request?". Only with
+    /// for: "Research wants to use Bash on git status. Say approve to allow it, or no to leave it.". Only with
     /// `voice_notices` on, and only for an approval that could be decided by voice anyway
     /// (not private, and short enough to be said in full). Off, a notice only says that an
     /// approval waits.

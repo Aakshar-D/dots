@@ -10,7 +10,7 @@
 //!
 //! One line is not built here: with "Ask me aloud about an approval" (`voice_ask_approvals`)
 //! on, the notice of an approval that could be decided by voice is the mind's own question
-//! about it ("Research wants to use Bash on git status. Approve this request?"), and the
+//! about it ("Research wants to use Bash on git status. Say approve to allow it, or no to leave it."), and the
 //! answer is listened for (`Service::need`, `Bridge::offer`; the spec's "An approval asked
 //! about aloud"). `asked_about` and `may_be_asked` say which approval and which words; when
 //! it cannot be asked, the line built here is said.
@@ -443,6 +443,13 @@ impl Notices {
         };
         self.spoke(now, kind, inbox.iter().map(|item| item.id.clone()));
         Some(line)
+    }
+
+    /// The notice of `id` was not said after all (its question could not be asked): it is
+    /// not one that was told of, and what waits is recounted from the Inbox at a later rest.
+    pub fn unsaid(&mut self, id: &str) {
+        self.last_spoken_ids.remove(id);
+        self.missed = true;
     }
 
     /// Events were missed: what waits is recounted from the Inbox at the next rest.

@@ -514,9 +514,10 @@ export function VoiceSection({
             </Label>
           </div>
           <p className="text-xs text-muted-foreground">
-            Sage says what the sol wants to do and asks whether to approve it. Say yes to
-            approve. Anything else leaves it waiting in your Inbox. Private approvals and long
-            commands are never read aloud.
+            Sage says what the sol wants to do and listens for a short while. Say the word
+            approve to allow it. A plain yes is not enough, since nobody woke Sage and it
+            may have been said to someone else. Anything else leaves it waiting in your
+            Inbox. Private approvals and long commands are never read aloud.
           </p>
         </div>
         <Field
