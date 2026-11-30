@@ -124,3 +124,43 @@ test("the Windows command runs nothing from outside this repository's releases",
   assert.notEqual(run.status, 0);
   assert.match(run.out, /outside https:\/\/github\.com\/Aakshar-D\/dots\/releases/);
 });
+
+/// A stand-in for the installer: it starts a program that outlives it by `seconds`, as the
+/// installer's last step starts Sage, and ends with `code`.
+function standIn(code, seconds) {
+  const file = join(mkdtempSync(join(tmpdir(), "sage-install-")), "setup.cmd");
+  const lines = ["@echo off", `start "" /b ping -n ${seconds} 127.0.0.1 >nul`, `exit ${code}`];
+  writeFileSync(file, lines.join("\r\n") + "\r\n");
+  return file;
+}
+
+/// Runs the whole command, the install too, with `installer` in the installer's place.
+function install(installer) {
+  const v = "1.12.0";
+  const env = { SAGE_ARCH: "x64", SAGE_DRY_RUN: "", SAGE_INSTALLER_FILE: installer };
+  const started = Date.now();
+  const run = dryRun("powershell", powershell, manifestFile(v, all(v)), env);
+  return run && { ...run, seconds: (Date.now() - started) / 1000 };
+}
+
+test("the Windows command says Sage is installed when the installer ends, not when what it started ends", (t) => {
+  if (process.platform !== "win32") return t.skip("the install itself needs Windows");
+  const run = install(standIn(0, 40));
+  if (!run) return t.skip("no powershell here");
+  assert.equal(run.status, 0, run.out);
+  assert.match(run.out, /The installer is open[\s\S]*Sage 1\.12\.0 is installed/);
+  assert.ok(run.seconds < 25, `waited ${run.seconds} s: for the program the installer started`);
+});
+
+test("the Windows command says so when the installer was closed or failed", (t) => {
+  if (process.platform !== "win32") return t.skip("the install itself needs Windows");
+  const closed = install(standIn(1, 1));
+  if (!closed) return t.skip("no powershell here");
+  assert.notEqual(closed.status, 0);
+  assert.match(closed.out, /closed before it finished, so Sage was not installed/);
+  assert.doesNotMatch(closed.out, /is installed\./);
+
+  const failed = install(standIn(3, 1));
+  assert.notEqual(failed.status, 0);
+  assert.match(failed.out, /The installer ended with code 3/);
+});

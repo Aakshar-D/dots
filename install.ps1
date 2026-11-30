@@ -75,13 +75,19 @@ try { & {
     Write-Host "Sage $($manifest.version): $url"
     if ($env:SAGE_DRY_RUN) { return }
 
-    $file = Join-Path $env:TEMP "Sage-$($manifest.version)-setup.exe"
-    $progress = $ProgressPreference
-    $ProgressPreference = 'SilentlyContinue'   # the progress bar slows the download many times over
-    try {
-        Invoke-WebRequest -UseBasicParsing -Uri $url -OutFile $file
-    } finally {
-        $ProgressPreference = $progress
+    # `SAGE_INSTALLER_FILE` is for the release's own check: a stand-in run in the installer's
+    # place, so that nothing is downloaded and nothing installed.
+    if ($env:SAGE_INSTALLER_FILE) {
+        $file = $env:SAGE_INSTALLER_FILE
+    } else {
+        $file = Join-Path $env:TEMP "Sage-$($manifest.version)-setup.exe"
+        $progress = $ProgressPreference
+        $ProgressPreference = 'SilentlyContinue'   # the progress bar slows the download many times over
+        try {
+            Invoke-WebRequest -UseBasicParsing -Uri $url -OutFile $file
+        } finally {
+            $ProgressPreference = $progress
+        }
     }
 
     $arguments = @()
@@ -102,6 +108,9 @@ try { & {
     $null = $installer.Handle
     $installer.WaitForExit()
     Remove-Item $file -ErrorAction SilentlyContinue
+    if ($installer.ExitCode -eq 1) {
+        throw 'The installer was closed before it finished, so Sage was not installed. Run this again to install it.'
+    }
     if ($installer.ExitCode -ne 0) {
         throw "The installer ended with code $($installer.ExitCode). Sage may not be installed."
     }

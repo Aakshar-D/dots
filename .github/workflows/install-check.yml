@@ -1,0 +1,32 @@
+# The install commands of the README (`install.ps1`, `install.sh`) and the release script,
+# checked on a pull request that changes them. The release workflow runs the same tests, but
+# only when a version is tagged: a mistake in a script would otherwise reach `master`, where
+# the README's commands read the scripts from, without any check.
+name: Install check
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - ".github/workflows/install-check.yml"
+      - "install.ps1"
+      - "install.sh"
+      - "tools/release/**"
+
+permissions:
+  contents: read
+
+jobs:
+  install:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      # On Windows both scripts run, and the install step itself against a stand-in installer.
+      # On a Mac, `install.sh` runs under the shell a Mac's Terminal gives it.
+      - name: Run the install and release scripts' tests
+        run: node --test tools/release/install.test.mjs tools/release/release.test.mjs
