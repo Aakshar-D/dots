@@ -3915,3 +3915,73 @@ fn a_result_with_a_secret_in_it_is_not_said() {
         Some("Posted to https://example.com/a just now")
     );
 }
+
+// ---- an approval asked about with nobody having spoken (`Mind::offer`) -------------------
+
+/// The notice of an approval, asked aloud: the question "approve it" asks, made from the
+/// record with no model asked, waiting for the same yes.
+#[tokio::test]
+async fn an_approval_is_offered_with_its_own_question_and_a_yes_approves_it() {
+    let t = T::start().await;
+    let dot = t.dot("Research").await;
+    let approval = t.approval(&dot, "ls -la").await;
+    let offer = t.mind.offer(&t.rt, &approval.id, &home()).await;
+    let offer = offer.expect("an approval in view is offered");
+    assert_eq!(
+        offer.question,
+        "Research wants to use Bash on ls -la. Approve this request?"
+    );
+    assert_eq!(offer.options, yes_no());
+    assert!(matches!(
+        &offer.card,
+        Card::Confirm { deed: Deed::Approve { approval_id, .. } } if approval_id == &approval.id
+    ));
+    assert!(t.mind.pending());
+    // Asking decides nothing.
+    assert_eq!(t.status(&approval).await, ApprovalStatus::Pending);
+    let got = t.hear("yes").await;
+    assert_eq!(dids(&got), vec!["Approved.".to_string()], "{got:?}");
+    assert_eq!(t.status(&approval).await, ApprovalStatus::Approved);
+    assert!(!t.mind.pending());
+    t.rt.shutdown();
+}
+
+/// A no, like any answer that is not a clear yes, approves nothing.
+#[tokio::test]
+async fn an_offered_approval_is_left_pending_by_a_no() {
+    let t = T::start().await;
+    let dot = t.dot("Research").await;
+    let approval = t.approval(&dot, "ls -la").await;
+    assert!(t.mind.offer(&t.rt, &approval.id, &home()).await.is_some());
+    let got = t.hear("no").await;
+    assert!(dids(&got).is_empty(), "{got:?}");
+    assert_eq!(t.status(&approval).await, ApprovalStatus::Pending);
+    assert!(!t.mind.pending());
+    t.rt.shutdown();
+}
+
+/// Nothing is offered, and nothing waits, for an approval that could not be decided by
+/// voice in one question: a private one, one too long to say in full, one that is gone;
+/// nor while another step waits on the person.
+#[tokio::test]
+async fn only_an_approval_that_can_be_said_in_full_is_offered() {
+    let t = T::start().await;
+    let dot = t.dot("Research").await;
+    let private = t.approval(&dot, "cat ~/.ssh/id_rsa").await;
+    assert_eq!(t.mind.offer(&t.rt, &private.id, &home()).await, None);
+    let long = t.approval(&dot, &format!("echo {}", "a".repeat(110))).await;
+    assert_eq!(t.mind.offer(&t.rt, &long.id, &home()).await, None);
+    assert_eq!(t.mind.offer(&t.rt, "no-such-approval", &home()).await, None);
+    assert!(!t.mind.pending());
+
+    let first = t.approval(&dot, "ls -la").await;
+    let second = t.approval(&dot, "git status").await;
+    assert!(t.mind.offer(&t.rt, &first.id, &home()).await.is_some());
+    // The first still waits; a second question would make its yes unclear.
+    assert_eq!(t.mind.offer(&t.rt, &second.id, &home()).await, None);
+    let got = t.hear("yes").await;
+    assert_eq!(dids(&got), vec!["Approved.".to_string()], "{got:?}");
+    assert_eq!(t.status(&first).await, ApprovalStatus::Approved);
+    assert_eq!(t.status(&second).await, ApprovalStatus::Pending);
+    t.rt.shutdown();
+}

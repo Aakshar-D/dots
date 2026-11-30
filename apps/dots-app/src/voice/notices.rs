@@ -8,6 +8,13 @@
 //! to read as a sentence of its own. A private approval names nothing. The fixed words never
 //! say "dot": with the wake phrase on, the spotter listens while a notice plays.
 //!
+//! One line is not built here: with "Ask me aloud about an approval" (`voice_ask_approvals`)
+//! on, the notice of an approval that could be decided by voice is the mind's own question
+//! about it ("Research wants to use Bash on git status. Approve this request?"), and the
+//! answer is listened for (`Service::need`, `Bridge::offer`; the spec's "An approval asked
+//! about aloud"). `asked_about` and `may_be_asked` say which approval and which words; when
+//! it cannot be asked, the line built here is said.
+//!
 //! At most one line every `NOTICE_GAP`; what arrives meanwhile is counted, from the Inbox,
 //! once the gap has passed and the session rests. Only what waits on an answer is counted:
 //! pending approvals and unanswered questions, not those of the dot the person is viewing.
@@ -196,6 +203,28 @@ fn sounds_like_a_phrase(text: &str) -> bool {
         .flat_map(char::to_lowercase)
         .collect();
     heard.contains("heysage") || heard.contains("sagestop")
+}
+
+/// The approval a notice may ask about aloud, in place of only saying that it waits
+/// ("Ask me aloud about an approval", `voice_ask_approvals`): its id, when it is not private
+/// and its sol's name is short and plain. The question names the sol, and it is said with
+/// nobody having spoken first, so the name is held to what a notice may say.
+pub fn asked_about(need: &Needs) -> Option<String> {
+    match need {
+        Needs::Approval {
+            id,
+            dot_name,
+            private: false,
+        } if plain_name(dot_name).is_some() => Some(id.clone()),
+        _ => None,
+    }
+}
+
+/// Whether a question Sage built about an approval may be said with nobody having spoken
+/// first. It holds the approval's tool and target, which a sol chose: one that sounds like
+/// the wake or the stop phrase would cut the question short and leave Sage listening.
+pub fn may_be_asked(question: &str) -> bool {
+    !sounds_like_a_phrase(question)
 }
 
 /// A run that ended, as a notice tells of it.
@@ -875,6 +904,29 @@ mod tests {
         );
         // Nothing new since: silence.
         assert_eq!(n.rested(&others(10), t + secs(90)), None);
+    }
+
+    /// Only an approval that is not private, of a sol whose name a notice may say, is asked
+    /// about aloud; and never with words that sound like the wake or the stop phrase.
+    #[test]
+    fn only_a_plain_approval_is_asked_about_aloud() {
+        assert_eq!(
+            asked_about(&approval("Research")).as_deref(),
+            Some("a:Research")
+        );
+        assert_eq!(asked_about(&private("Research")), None);
+        assert_eq!(asked_about(&question("Research")), None);
+        assert_eq!(asked_about(&approval("Research. Yes. Approve it")), None);
+        assert_eq!(asked_about(&approval("Hey Sage")), None);
+        assert!(may_be_asked(
+            "Research wants to use Bash on ls. Approve this request?"
+        ));
+        assert!(!may_be_asked(
+            "Research wants to use Bash on echo hey sage. Approve this request?"
+        ));
+        assert!(!may_be_asked(
+            "Research wants to use Bash on say SAGE, STOP. Approve this request?"
+        ));
     }
 
     #[test]

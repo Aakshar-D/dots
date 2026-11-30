@@ -40,6 +40,7 @@ async fn an_empty_table_gives_the_defaults() {
     assert_eq!(s.voice_mic, None);
     assert_eq!(s.voice_speaker, None);
     assert!(!s.voice_notices);
+    assert!(!s.voice_ask_approvals);
     // A run the person started is told of when it ends (once voice is on).
     assert_eq!(s.voice_done_notices, DoneNotices::Mine);
 }
@@ -84,6 +85,7 @@ async fn settings_round_trip() {
         voice_mic: Some("{0.0.1.00000000}.{mic-id}".into()),
         voice_speaker: Some("{0.0.0.00000000}.{speaker-id}".into()),
         voice_notices: true,
+        voice_ask_approvals: true,
         voice_done_notices: DoneNotices::All,
         spend_daily_usd: Some(12.5),
         spend_daily_tokens: Some(500_000),

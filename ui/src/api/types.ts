@@ -1224,6 +1224,8 @@ export const Settings = z.strictObject({
   voice_speaker: nullable(z.string()),
   // Notices are said aloud while Open Dot is idle.
   voice_notices: z.boolean(),
+  // The notice of an approval is its question, and the answer is listened for.
+  voice_ask_approvals: z.boolean(),
   voice_done_notices: DoneNotices,
   // When sessions are compacted or started fresh, unless a dot has its own rules.
   context_rules: ContextRules,

@@ -141,6 +141,12 @@ pub struct Settings {
     pub voice_speaker: Option<String>,
     /// Open Dot says notices (a question waiting, a run that ended) aloud while it is idle.
     pub voice_notices: bool,
+    /// The notice of an approval is its question, said aloud, and the answer is listened
+    /// for: "Research wants to use Bash on git status. Approve this request?". Only with
+    /// `voice_notices` on, and only for an approval that could be decided by voice anyway
+    /// (not private, and short enough to be said in full). Off, a notice only says that an
+    /// approval waits.
+    pub voice_ask_approvals: bool,
     /// Which runs Open Sage tells of aloud when they end. A run the person handed over by
     /// voice is told of whatever this says: they asked aloud.
     pub voice_done_notices: DoneNotices,
@@ -197,6 +203,7 @@ impl Default for Settings {
             voice_mic: None,
             voice_speaker: None,
             voice_notices: false,
+            voice_ask_approvals: false,
             voice_done_notices: DoneNotices::default(),
             spend_daily_usd: None,
             spend_daily_tokens: None,

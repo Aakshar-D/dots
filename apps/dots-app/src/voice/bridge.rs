@@ -15,7 +15,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use async_trait::async_trait;
 use dots_core::open_dot::picture::View;
 use dots_core::open_dot::quick::{quick, Quick};
-use dots_core::open_dot::{MindEvent, Then};
+use dots_core::open_dot::{MindEvent, Offer, Then};
 use dots_voice::{After, Session, SessionEvent, State};
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
 use tokio::sync::oneshot;
@@ -39,6 +39,9 @@ pub trait SessionPort: Send + Sync {
     fn state(&self) -> State;
     /// Something to say that answers no turn; spoken only while `Idle`, dropped otherwise.
     fn notice(&self, text: &str);
+    /// A question that answers no turn: said while `Idle`, then the answer is listened for.
+    /// Not said, the session sends `SessionEvent::Unasked`.
+    fn notice_ask(&self, text: &str);
 }
 
 impl SessionPort for Session {
@@ -78,6 +81,9 @@ impl SessionPort for Session {
     fn notice(&self, text: &str) {
         Session::notice(self, text);
     }
+    fn notice_ask(&self, text: &str) {
+        Session::notice_ask(self, text);
+    }
 }
 
 /// What the bridge needs of Open Dot's mind (`dots_core::open_dot::Mind` over the runtime).
@@ -95,6 +101,11 @@ pub trait MindPort: Send + Sync {
     /// A sentence is likely to follow within a moment: the mind gets ready to think.
     /// Nothing by default.
     fn warm(&self) {}
+    /// The question to ask about an approval that just arrived, with its step waiting at the
+    /// mind from then on (`Mind::offer`). None by default.
+    async fn offer(&self, _approval_id: &str, _view: &View) -> Option<Offer> {
+        None
+    }
 }
 
 /// How a reply ends, in the session's terms.
@@ -259,7 +270,70 @@ impl Bridge {
             // The sentence may be over within a second: the model's CLI is started now, so
             // it is ready when the sentence is.
             SessionEvent::Pausing => self.mind.warm(),
+            // The question of `offer` was not said: its step and what it showed go, as when a
+            // question's asking time runs out. Only that question can be the one showing
+            // with no turn live: the session sends this before anything a later turn asks.
+            SessionEvent::Unasked => {
+                let mut s = self.lock();
+                if s.live.is_none() && s.asking {
+                    self.drop_live(&mut s);
+                }
+            }
         }
+    }
+
+    /// Asks aloud about the approval `approval_id`, which just arrived, and listens for the
+    /// answer: the question "approve it" would ask, with nobody having spoken first. Called
+    /// while the session rests with the stage closed (a notice's moment). Whether it was
+    /// asked; when not, nothing waits and the caller says its plain notice.
+    ///
+    /// The step waits at the mind from before the question is spoken, and every way the
+    /// question can fail to be heard whole drops it, as for a question of a turn: the session
+    /// not resting after all (`Unasked`), the question cut short (`cut`, or the session's
+    /// own rest after a cut), no answer in time (`rested`). `speakable` is asked about the
+    /// question's words before anything is said.
+    pub async fn offer(&self, approval_id: &str, speakable: fn(&str) -> bool) -> bool {
+        let view = {
+            let s = self.lock();
+            if s.live.is_some() || s.showing || s.asking {
+                return false;
+            }
+            s.view.clone()
+        };
+        let Some(offer) = self.mind.offer(approval_id, &view).await else {
+            return false;
+        };
+        let mut s = self.lock();
+        let question = offer.question.trim().to_string();
+        // Things may have moved while the mind looked: then the step does not wait either.
+        if s.live.is_some()
+            || s.showing
+            || s.asking
+            || question.is_empty()
+            || !speakable(&question)
+            || self.session.state() != State::Idle
+        {
+            self.lapse();
+            return false;
+        }
+        // As `open` does: the answer is heard even after an Esc.
+        s.closed = false;
+        s.owed = None;
+        s.options = offer.options.clone();
+        s.seq += 1;
+        let seq = s.seq;
+        s.asking = true;
+        s.showing = true;
+        s.shown += 1;
+        s.gap = false;
+        self.send(VoiceEvent::Card { card: offer.card });
+        self.send(VoiceEvent::Ask {
+            question: question.clone(),
+            options: offer.options,
+            seq,
+        });
+        self.session.notice_ask(&question);
+        true
     }
 
     /// No turn is live and no question or card shows: with the session Idle, the stage is
@@ -724,6 +798,7 @@ mod tests {
         Filler(u64, String),
         Answered(String),
         Notice(String),
+        NoticeAsk(String),
     }
 
     impl Call {
@@ -805,6 +880,9 @@ mod tests {
         fn notice(&self, text: &str) {
             self.push(Call::Notice(text.into()));
         }
+        fn notice_ask(&self, text: &str) {
+            self.push(Call::NoticeAsk(text.into()));
+        }
     }
 
     /// One step of a scripted mind turn.
@@ -826,6 +904,7 @@ mod tests {
         Lapse,
         Cancel,
         Reset,
+        Offer(String),
     }
 
     #[derive(Default)]
@@ -836,6 +915,8 @@ mod tests {
         pending: AtomicBool,
         reset_drops: AtomicBool,
         inputs: AtomicU64,
+        /// What `offer` answers once; with it the step waits, as at the mind.
+        offers: Mutex<Option<Offer>>,
     }
 
     impl FakeMind {
@@ -892,6 +973,12 @@ mod tests {
         }
         fn input_arrived(&self) {
             self.inputs.fetch_add(1, Ordering::SeqCst);
+        }
+        async fn offer(&self, approval_id: &str, _view: &View) -> Option<Offer> {
+            self.push(MindCall::Offer(approval_id.into()));
+            let offer = self.offers.lock().unwrap().take()?;
+            self.pending.store(true, Ordering::SeqCst);
+            Some(offer)
         }
     }
 
@@ -2447,5 +2534,136 @@ mod tests {
             },
         );
         assert_eq!(*handed.lock().unwrap(), ["run-1", "run-2"]);
+    }
+
+    // ---- an approval asked about with nobody having spoken (`offer`) ----------------------
+
+    const WANTS: &str = "Research wants to use Bash on ls. Approve this request?";
+
+    /// A rig at rest whose mind has the question for approval `ap1`.
+    fn offering() -> Rig {
+        let r = rig();
+        *r.session.state.lock().unwrap() = State::Idle;
+        *r.mind.offers.lock().unwrap() = Some(Offer {
+            question: WANTS.into(),
+            options: vec!["Yes".into(), "No".into()],
+            card: Card::List {
+                title: "the deed".into(),
+                lines: vec![],
+            },
+        });
+        r
+    }
+
+    fn any(_: &str) -> bool {
+        true
+    }
+
+    fn none(_: &str) -> bool {
+        false
+    }
+
+    /// The question is shown and said, the step waits, and the stage is no longer at rest
+    /// (so no notice is said over it). The answer then reaches the mind as any other.
+    #[tokio::test]
+    async fn an_offered_approval_is_asked_aloud_and_its_answer_reaches_the_mind() {
+        let mut r = offering();
+        assert!(r.bridge.at_rest());
+        assert!(r.bridge.offer("ap1", any).await);
+        assert_eq!(r.mind.calls(), [MindCall::Offer("ap1".into())]);
+        assert_eq!(r.session.calls(), [Call::NoticeAsk(WANTS.into())]);
+        let ui = r.ui();
+        assert!(matches!(ui[0], VoiceEvent::Card { .. }), "{ui:?}");
+        assert_eq!(ui[1], ask_ev(WANTS, &["Yes", "No"], 1));
+        assert!(!r.bridge.at_rest());
+        assert!(r.mind.pending());
+        // Said to its end: the session asks, and nothing lapses.
+        state(&r, State::Speaking);
+        state(&r, State::Asking);
+        assert!(r.mind.pending());
+        r.mind.script(vec![Step::Pending(false), end(Then::Rest)]);
+        r.heard("yes", 7);
+        settle().await;
+        assert_eq!(r.mind.calls().last(), Some(&MindCall::Hear("yes".into())));
+    }
+
+    /// The answer is heard even when the stage was closed with Esc before the question.
+    #[tokio::test]
+    async fn an_offered_approval_is_answered_after_an_esc() {
+        let r = offering();
+        r.bridge.close();
+        assert!(r.bridge.offer("ap1", any).await);
+        r.heard("yes", 7);
+        settle().await;
+        assert_eq!(r.mind.calls().last(), Some(&MindCall::Hear("yes".into())));
+    }
+
+    /// Every way the question can fail to be heard whole leaves nothing waiting for a yes:
+    /// the session did not say it, it was cut off, or no answer came.
+    #[tokio::test]
+    async fn an_offered_approval_not_heard_whole_leaves_nothing_waiting() {
+        // not said: the session was not resting after all
+        let mut r = offering();
+        assert!(r.bridge.offer("ap1", any).await);
+        r.ui();
+        r.bridge.on_session(SessionEvent::Unasked);
+        assert!(!r.mind.pending());
+        assert!(r.bridge.at_rest());
+        assert!(r.ui().contains(&VoiceEvent::Cleared));
+
+        // cut off ("Hey Sage", "Sage, stop", the hotkey): the session listens
+        let mut r = offering();
+        assert!(r.bridge.offer("ap1", any).await);
+        state(&r, State::Speaking);
+        r.ui();
+        state(&r, State::Listening);
+        assert!(!r.mind.pending());
+        assert!(r.ui().contains(&VoiceEvent::Cleared));
+
+        // no answer in time, or the question was cut short by the speaker: the session rests
+        let mut r = offering();
+        assert!(r.bridge.offer("ap1", any).await);
+        state(&r, State::Speaking);
+        state(&r, State::Asking);
+        r.ui();
+        state(&r, State::Idle);
+        assert!(!r.mind.pending());
+        assert!(r.bridge.at_rest());
+        assert!(r.ui().contains(&VoiceEvent::Cleared));
+    }
+
+    /// Nothing is said, shown or left waiting when the mind has no question for it, when its
+    /// words may not be said unasked, or when the stage is not at rest.
+    #[tokio::test]
+    async fn an_approval_that_cannot_be_asked_about_is_not_offered() {
+        // the mind has none (private, too long to say, not in view)
+        let mut r = rig();
+        *r.session.state.lock().unwrap() = State::Idle;
+        assert!(!r.bridge.offer("ap1", any).await);
+        assert!(r.session.calls().is_empty());
+        assert!(r.ui().is_empty());
+        assert!(r.bridge.at_rest());
+
+        // its words sound like the wake phrase: the step the mind installed is dropped
+        let mut r = offering();
+        assert!(!r.bridge.offer("ap1", none).await);
+        assert!(!r.mind.pending());
+        assert!(r.session.calls().is_empty());
+        assert!(r.ui().is_empty());
+
+        // the session is not resting
+        let mut r = offering();
+        *r.session.state.lock().unwrap() = State::Listening;
+        assert!(!r.bridge.offer("ap1", any).await);
+        assert!(!r.mind.pending());
+        assert!(r.session.calls().is_empty());
+        assert!(r.ui().is_empty());
+
+        // a question of a turn is showing: the mind is not even asked
+        let mut r = offering();
+        asked(&mut r).await;
+        let before = r.mind.calls().len();
+        assert!(!r.bridge.offer("ap1", any).await);
+        assert_eq!(r.mind.calls().len(), before);
     }
 }

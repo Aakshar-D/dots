@@ -147,6 +147,15 @@ pub enum Then {
     Ask,
 }
 
+/// A question the mind asks of its own accord (`Mind::offer`): what the app says and shows.
+/// The step it is about waits in the mind already.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Offer {
+    pub question: String,
+    pub options: Vec<String>,
+    pub card: Card,
+}
+
 /// What the stage shows beside the words.
 #[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -710,6 +719,64 @@ impl Mind {
             .pending
             .as_ref()
             .is_some_and(|p| !self.timed_out(p))
+    }
+
+    /// Asks about an approval that just arrived, without the person having spoken: the step
+    /// "approve it" would ask, made from the record and waiting for the same yes. The app
+    /// says the question aloud and listens for the answer (the spoken notice of an approval,
+    /// when the person chose to be asked).
+    ///
+    /// `None`, and nothing waits, unless all of this holds: the approval is in this view's
+    /// picture (so it is pending, not private, and of this account and workspace); what it
+    /// asks can be said in full (a long or cut target, or none, is read on screen, and a yes
+    /// is never asked on what was not heard); and nothing else waits on the person.
+    ///
+    /// The yes is checked as any other: against a fresh picture, by `confirmed`. A
+    /// conversation that ended by time is forgotten first, as the next turn would forget it,
+    /// so that the answering turn does not forget the step with it.
+    pub async fn offer(&self, rt: &Runtime, approval_id: &str, view: &View) -> Option<Offer> {
+        let picture = Picture::take(rt, view).await.ok()?;
+        let line = picture.approvals.iter().find(|a| a.id == approval_id)?;
+        let wish = Wish::Approve {
+            a: line.handle.clone(),
+        };
+        let Step::Confirm {
+            deed,
+            question,
+            on_screen: false,
+        } = plan(&wish, &picture, view)
+        else {
+            return None;
+        };
+        let mut s = lock(&self.state);
+        if s.pending.is_some() {
+            return None;
+        }
+        let now = Instant::now();
+        if s.last_heard
+            .is_some_and(|at| now.duration_since(at) > self.idle_forget)
+        {
+            s.forget();
+        }
+        s.last_heard = Some(now);
+        s.pending = Some(Pending {
+            kind: Waiting::Confirm {
+                deed: deed.clone(),
+                question: question.clone(),
+            },
+            account: view.account.clone(),
+            workspace: view.workspace.clone(),
+            asked_at: now,
+            first_asked: now,
+            retried: false,
+            repeats: 0,
+            words: String::new(),
+        });
+        Some(Offer {
+            question,
+            options: yes_no(),
+            card: Card::Confirm { deed },
+        })
     }
 
     /// Not answered within the pending limit, or asked first `MAX_WAITS` limits ago.

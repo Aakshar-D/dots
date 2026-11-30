@@ -177,6 +177,9 @@ impl SessionPort for FakeSession {
     fn notice(&self, text: &str) {
         self.push(format!("notice {text}"));
     }
+    fn notice_ask(&self, text: &str) {
+        self.push(format!("ask {text}"));
+    }
 }
 
 impl SessionControl for FakeSession {
@@ -1944,4 +1947,25 @@ async fn a_run_the_mind_hands_over_in_a_turn_is_told_of_when_it_ends() {
         .run_ended(research_done("r1", TriggerKind::Chat))
         .await;
     assert_eq!(noticed(&session), [ASKED_LINE]);
+}
+
+/// "Ask me aloud about an approval" is on and the mind has no question for this one (it is
+/// private, too long to say, or not in view): the plain notice is said, as with it off.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_approval_that_cannot_be_asked_about_is_said_as_a_plain_notice() {
+    let r = rig(Mode::Normal).await;
+    *r.host.waiting.lock().unwrap() = research_waits();
+    r.svc.enable(true).await.unwrap();
+    save(
+        &r,
+        Settings {
+            voice_notices: true,
+            voice_ask_approvals: true,
+            ..on()
+        },
+    )
+    .await;
+    session_in(&r, State::Idle).await;
+    r.svc.need(research()).await;
+    assert_eq!(noticed(&r.factory.session(0)), [RESEARCH_LINE]);
 }
