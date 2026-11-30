@@ -188,6 +188,11 @@ html.dark {
   html {
     @apply font-sans;
     }
+  /* A fieldset is by default never narrower than its widest row, whatever holds it: in a
+     small window a settings section then ran off the right edge, its buttons with it. */
+  fieldset {
+    min-width: 0;
+    }
   h1 {
     font-size: 20px;
     font-weight: 700;

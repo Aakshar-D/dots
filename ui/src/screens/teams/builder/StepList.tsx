@@ -197,19 +197,22 @@ export function StepCard({ step, number }: { step: Step; number: string }) {
         mine && "border-destructive",
       )}
     >
+      {/* The name shares its row with the badge and the buttons; what the step does has the
+          card's whole width below. Beside the buttons, in the narrow card of a branch's path,
+          it was squeezed into a column a few words wide. */}
       <div className="flex items-start gap-2">
-        <div className="flex min-w-0 flex-1 flex-col gap-0.5">
-          <span className={cn("font-semibold", step.kind === "check" && "text-needs")}>
-            {number} · {name}
-          </span>
-          <span className="text-xs text-muted-foreground">
-            {stepLine(step, builder.steps, nameOf)}
-          </span>
-          {delegate && <span className="text-xs text-primary">{delegate}</span>}
-        </div>
+        <span
+          className={cn("min-w-0 flex-1 font-semibold", step.kind === "check" && "text-needs")}
+        >
+          {number} · {name}
+        </span>
         <Badge variant="outline">{badge}</Badge>
         <StepButtons step={step} name={name} />
       </div>
+      <span className="-mt-0.5 text-xs text-muted-foreground">
+        {stepLine(step, builder.steps, nameOf)}
+      </span>
+      {delegate && <span className="-mt-0.5 text-xs text-primary">{delegate}</span>}
       {mine && (
         <p id={problemId} className="text-xs text-destructive">
           {mine.message}
