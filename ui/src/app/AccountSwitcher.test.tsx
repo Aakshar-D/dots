@@ -48,6 +48,25 @@ describe("the account switcher", () => {
     expect(within(menu).getByRole("menuitem", { name: "Manage accounts" })).toBeVisible();
   });
 
+  // The rail blurs what is behind it, which keeps all it holds on its own layer, under the
+  // page beside it: a menu left inside the rail could not be clicked and showed through.
+  it("draws the menu in the window, not inside the rail", async () => {
+    const { user } = setup();
+    const button = await screen.findByRole("button", { name: /^Account:/ });
+    await user.click(button);
+    const menu = screen.getByRole("menu");
+    expect(menu.parentElement).toBe(document.body);
+    expect(menu.closest("nav")).toBeNull();
+    // A click in it is still a click in the menu: it does not close before the pick lands.
+    await user.click(within(menu).getByRole("menuitem", { name: "Manage accounts" }));
+    expect(screen.queryByRole("menu")).toBeNull();
+    // Esc closes it and gives the focus back to the button.
+    await user.click(button);
+    expect(screen.getByRole("menu")).toBeVisible();
+    await user.keyboard("{Escape}");
+    expect(screen.queryByRole("menu")).toBeNull();
+  });
+
   it("switches to the account picked", async () => {
     const { user } = setup();
     await user.click(await screen.findByRole("button", { name: /^Account:/ }));

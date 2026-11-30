@@ -2,6 +2,7 @@ import { useMutation, useQuery } from "@tanstack/react-query";
 import { cn } from "cn";
 import { Check } from "lucide-react";
 import { Fragment, useEffect, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import { useLocation, useNavigate } from "react-router";
 
 import { commands } from "@/api/commands";
@@ -40,8 +41,11 @@ const ITEM =
 /// of Personal and the joined accounts, with what waits in each.
 export function AccountSwitcher() {
   const [open, setOpen] = useState(false);
+  // Where the menu is drawn in the window: beside the button, measured when it opens.
+  const [at, setAt] = useState({ top: 0, left: 0 });
   const root = useRef<HTMLDivElement>(null);
   const trigger = useRef<HTMLButtonElement>(null);
+  const menu = useRef<HTMLDivElement>(null);
   const navigate = useNavigate();
   const { pathname } = useLocation();
   const switchAccount = useSwitchAccount();
@@ -75,20 +79,27 @@ export function AccountSwitcher() {
         trigger.current?.focus();
       }
     };
+    // The menu is drawn outside the rail (see below), so a click in it is not one in `root`.
     const onDown = (e: MouseEvent) => {
-      if (!root.current?.contains(e.target as Node)) setOpen(false);
+      const target = e.target as Node;
+      if (!root.current?.contains(target) && !menu.current?.contains(target)) setOpen(false);
     };
+    // Its place was measured from the button when it opened: a window that changes size
+    // would leave it where the button no longer is.
+    const onResize = () => setOpen(false);
     document.addEventListener("keydown", onKey);
     document.addEventListener("mousedown", onDown);
+    window.addEventListener("resize", onResize);
     return () => {
       document.removeEventListener("keydown", onKey);
       document.removeEventListener("mousedown", onDown);
+      window.removeEventListener("resize", onResize);
     };
   }, [open]);
 
   // Focus the first item when the menu opens, so the keyboard can take it from there.
   useEffect(() => {
-    if (open) root.current?.querySelector<HTMLElement>('[role^="menuitem"]')?.focus();
+    if (open) menu.current?.querySelector<HTMLElement>('[role^="menuitem"]')?.focus();
   }, [open]);
 
   // The current account's workspaces; the list shows only when it has more than Default, and
@@ -126,10 +137,15 @@ export function AccountSwitcher() {
     setOpen(false);
     navigate("/settings/account");
   }
+  function toggle() {
+    const box = trigger.current?.getBoundingClientRect();
+    if (box) setAt({ top: box.top, left: box.right + 8 });
+    setOpen((o) => !o);
+  }
   function onMenuKey(e: React.KeyboardEvent) {
     if (e.key !== "ArrowDown" && e.key !== "ArrowUp") return;
     e.preventDefault();
-    const items = [...(root.current?.querySelectorAll<HTMLElement>('[role^="menuitem"]') ?? [])];
+    const items = [...(menu.current?.querySelectorAll<HTMLElement>('[role^="menuitem"]') ?? [])];
     const at = items.indexOf(document.activeElement as HTMLElement);
     const next = (at + (e.key === "ArrowDown" ? 1 : -1) + items.length) % items.length;
     items[next]?.focus();
@@ -144,7 +160,7 @@ export function AccountSwitcher() {
         title={`Account: ${currentName}`}
         aria-haspopup="menu"
         aria-expanded={open}
-        onClick={() => setOpen((o) => !o)}
+        onClick={toggle}
         className="relative flex size-9 items-center justify-center rounded-full bg-primary text-xs font-semibold text-primary-foreground"
       >
         {initials(identity?.name)}
@@ -155,78 +171,86 @@ export function AccountSwitcher() {
           {Array.from(currentName)[0]?.toUpperCase()}
         </span>
       </button>
-      {open && (
-        <div
-          role="menu"
-          aria-label="Accounts"
-          onKeyDown={onMenuKey}
-          className="absolute top-0 left-full z-50 ml-2 flex w-64 flex-col gap-0.5 rounded-lg border bg-popover p-1 text-popover-foreground shadow-md"
-        >
-          {accounts.map((a) => {
-            const count = waiting.get(a.id) ?? 0;
-            const role = accessRole(accessOf(a.org ?? undefined, a.org ? a.id : null));
-            const status = a.org && a.org.status !== "connected" ? a.org : null;
-            return (
-              <Fragment key={a.id}>
-                <button
-                  type="button"
-                  role="menuitemradio"
-                  aria-checked={a.id === currentId}
-                  className={ITEM}
-                  onClick={() => choose(a.id)}
-                >
-                  <Check
-                    className={cn("size-4 shrink-0", a.id !== currentId && "invisible")}
-                    aria-hidden
-                  />
-                  <span className="min-w-0 flex-1 truncate">{a.name}</span>
-                  {role && <span className="text-xs text-muted-foreground">{roleLabel(role)}</span>}
-                  {status && (
-                    <span className={cn("text-xs first-letter:uppercase", ORG_TONE[status.status])}>
-                      {status.status_text}
-                    </span>
-                  )}
-                  {count > 0 && (
-                    <span
-                      data-tone="needs"
-                      className="rounded-full bg-needs px-1.5 text-[10px] text-needs-foreground"
-                    >
-                      {count}
-                    </span>
-                  )}
-                </button>
-                {a.id === currentId && workspaces.length > 1 && (
-                  <div role="group" aria-label="Workspaces" className="flex flex-col gap-0.5 pl-4">
-                    {workspaces.map((w) => (
-                      <button
-                        key={w.id}
-                        type="button"
-                        role="menuitemradio"
-                        aria-checked={w.id === scope?.workspace}
-                        className={ITEM}
-                        onClick={() => chooseWorkspace(w.id)}
+      {/* Drawn in the window, not in the rail. The rail blurs what is behind it, and a blurred
+          surface keeps all it holds on its own layer: a menu left inside it was painted under
+          the page beside the rail, could not be clicked there, and could not blur the page
+          itself, so it showed through. */}
+      {open &&
+        createPortal(
+          <div
+            ref={menu}
+            role="menu"
+            aria-label="Accounts"
+            onKeyDown={onMenuKey}
+            style={{ top: at.top, left: at.left, maxHeight: `calc(100vh - ${at.top}px - 8px)` }}
+            className="fixed z-50 flex w-64 flex-col gap-0.5 overflow-y-auto rounded-lg border bg-popover p-1 text-sm text-popover-foreground shadow-md"
+          >
+            {accounts.map((a) => {
+              const count = waiting.get(a.id) ?? 0;
+              const role = accessRole(accessOf(a.org ?? undefined, a.org ? a.id : null));
+              const status = a.org && a.org.status !== "connected" ? a.org : null;
+              return (
+                <Fragment key={a.id}>
+                  <button
+                    type="button"
+                    role="menuitemradio"
+                    aria-checked={a.id === currentId}
+                    className={ITEM}
+                    onClick={() => choose(a.id)}
+                  >
+                    <Check
+                      className={cn("size-4 shrink-0", a.id !== currentId && "invisible")}
+                      aria-hidden
+                    />
+                    <span className="min-w-0 flex-1 truncate">{a.name}</span>
+                    {role && <span className="text-xs text-muted-foreground">{roleLabel(role)}</span>}
+                    {status && (
+                      <span className={cn("text-xs first-letter:uppercase", ORG_TONE[status.status])}>
+                        {status.status_text}
+                      </span>
+                    )}
+                    {count > 0 && (
+                      <span
+                        data-tone="needs"
+                        className="rounded-full bg-needs px-1.5 text-[10px] text-needs-foreground"
                       >
-                        <Check
-                          className={cn("size-4 shrink-0", w.id !== scope?.workspace && "invisible")}
-                          aria-hidden
-                        />
-                        <span className="min-w-0 flex-1 truncate">{w.name}</span>
-                      </button>
-                    ))}
-                  </div>
-                )}
-              </Fragment>
-            );
-          })}
-          <div role="separator" className="my-1 h-px bg-border" />
-          <button type="button" role="menuitem" className={ITEM} onClick={manage}>
-            Join an account
-          </button>
-          <button type="button" role="menuitem" className={ITEM} onClick={manage}>
-            Manage accounts
-          </button>
-        </div>
-      )}
+                        {count}
+                      </span>
+                    )}
+                  </button>
+                  {a.id === currentId && workspaces.length > 1 && (
+                    <div role="group" aria-label="Workspaces" className="flex flex-col gap-0.5 pl-4">
+                      {workspaces.map((w) => (
+                        <button
+                          key={w.id}
+                          type="button"
+                          role="menuitemradio"
+                          aria-checked={w.id === scope?.workspace}
+                          className={ITEM}
+                          onClick={() => chooseWorkspace(w.id)}
+                        >
+                          <Check
+                            className={cn("size-4 shrink-0", w.id !== scope?.workspace && "invisible")}
+                            aria-hidden
+                          />
+                          <span className="min-w-0 flex-1 truncate">{w.name}</span>
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                </Fragment>
+              );
+            })}
+            <div role="separator" className="my-1 h-px bg-border" />
+            <button type="button" role="menuitem" className={ITEM} onClick={manage}>
+              Join an account
+            </button>
+            <button type="button" role="menuitem" className={ITEM} onClick={manage}>
+              Manage accounts
+            </button>
+          </div>,
+          document.body,
+        )}
     </div>
   );
 }
