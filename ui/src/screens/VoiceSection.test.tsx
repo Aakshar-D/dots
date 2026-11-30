@@ -143,6 +143,32 @@ describe("Settings > Voice", () => {
     expect(saved.voice_tone).toBe(false);
   });
 
+  it("asks aloud about an approval only with spoken notices on", async () => {
+    voice(ready, {
+      ...sample.settings,
+      voice_enabled: true,
+      voice_notices: false,
+      voice_ask_approvals: false,
+    });
+    const { user } = renderApp("/settings/voice");
+    const ask = await screen.findByRole("switch", {
+      name: "Ask me aloud about an approval, and listen for my answer",
+    });
+    expect(ask).toBeDisabled();
+    expect(ask).not.toBeChecked();
+    await user.click(
+      screen.getByRole("switch", { name: "Tell me aloud when something needs me" }),
+    );
+    expect(ask).toBeEnabled();
+    await user.click(ask);
+    expect(ask).toBeChecked();
+    await user.click(screen.getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(backend.callsTo("update_settings")).toHaveLength(1));
+    const saved = backend.callsTo("update_settings")[0].settings as Settings;
+    expect(saved.voice_notices).toBe(true);
+    expect(saved.voice_ask_approvals).toBe(true);
+  });
+
   it("picks which finished sols Sage tells of aloud", async () => {
     voice(ready, { ...sample.settings, voice_enabled: true });
     const { user } = renderApp("/settings/voice");

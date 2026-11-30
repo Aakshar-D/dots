@@ -342,6 +342,15 @@ fn joined(heard: &str) -> String {
 /// Whether the whole utterance is a firm yes to a step of `kind` (`FIRM_YES` or the kind's own
 /// verb, with the same filler trimmed as `quick`). Only this, or a click on Yes, passes a
 /// confirmation; a spoken position word never does.
+/// Whether the whole utterance is this kind's own word ("approve" for an approval). It is the
+/// only spoken answer that passes a step Sage asked about of its own accord
+/// (`Mind::await_offer`): nobody woke Sage for it, so a plain "yes" or "yeah" may have been
+/// said to someone else in the room.
+pub fn own_yes(heard: &str, kind: ConfirmKind) -> bool {
+    let j = joined(heard);
+    !j.is_empty() && kind.own_words().contains(&j.as_str())
+}
+
 pub fn firm_yes(heard: &str, kind: ConfirmKind) -> bool {
     let j = joined(heard);
     !j.is_empty()

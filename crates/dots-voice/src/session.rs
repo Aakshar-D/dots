@@ -342,6 +342,9 @@ pub enum SessionEvent {
     Trouble {
         message: String,
     },
+    /// A question to ask with no turn (`Session::notice_ask`) was not said: the session was
+    /// not resting, or no speaker works. Nothing was spoken, and no answer is listened for.
+    Unasked,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -723,6 +726,7 @@ enum Command {
         text: String,
     },
     Notice(String),
+    NoticeAsk(String),
     Settings(SessionSettings),
     VoiceLevel(f32),
     SetVoice {
@@ -934,6 +938,14 @@ impl Session {
     /// Something to say that answers no turn; spoken only while `Idle`, dropped otherwise.
     pub fn notice(&self, text: &str) {
         self.send(Command::Notice(text.to_string()));
+    }
+
+    /// A question that answers no turn: said while `Idle`, and once it was said to its end
+    /// the session listens for the answer as after any question (`After::Ask`). Cut short,
+    /// it is not asked. While not `Idle`, or without a speaker, nothing is said and
+    /// `SessionEvent::Unasked` is sent, so that whoever asked knows no answer will come.
+    pub fn notice_ask(&self, text: &str) {
+        self.send(Command::NoticeAsk(text.to_string()));
     }
 
     /// Takes effect at once.
@@ -1352,6 +1364,17 @@ impl Worker {
                 self.speaker_told = false;
                 if self.state == State::Idle && self.ready_sink() {
                     self.say_alone(&text, After::Rest);
+                }
+            }
+            Command::NoticeAsk(text) => {
+                self.speaker_told = false;
+                if self.state == State::Idle && self.ready_sink() {
+                    self.say_alone(&text, After::Ask);
+                    // A question as any other: cut short, it is not asked (`after_speech`).
+                    self.question_reply = Some(self.replies_started);
+                    self.question_cut = false;
+                } else {
+                    self.send(SessionEvent::Unasked);
                 }
             }
             Command::Settings(settings) => {
@@ -4833,6 +4856,85 @@ mod tests {
         r.session.notice("Not now.");
         r.nothing_more();
         assert_eq!(r.speaker.said(), ["An update is ready."]);
+    }
+
+    /// A question that answers no turn (the notice of an approval, asked aloud): it is said,
+    /// then the answer is listened for and becomes a turn, as after any question.
+    #[test]
+    fn a_question_of_no_turn_is_said_and_its_answer_is_heard() {
+        let mut r = rig(Opts::default());
+        r.expect_state(State::Idle, false);
+        r.session
+            .notice_ask("Research wants to use Bash. Approve this request?");
+        r.expect_state(State::Speaking, false);
+        r.expect_saying("Research wants to use Bash.");
+        r.expect_saying("Approve this request?");
+        r.until_speech_done();
+        r.clock.advance(250);
+        r.expect_state(State::Asking, true);
+        r.sentence();
+        assert_eq!(r.next(), SessionEvent::Hearing { text: "yes".into() });
+        match r.next() {
+            SessionEvent::Heard { text, .. } => assert_eq!(text, "yes"),
+            other => panic!("expected Heard, got {other:?}"),
+        }
+        r.expect_state(State::Thinking, false);
+    }
+
+    /// With no answer it rests and says so, as after any question.
+    #[test]
+    fn a_question_of_no_turn_left_unanswered_rests() {
+        let mut r = rig(Opts::default());
+        r.expect_state(State::Idle, false);
+        r.session.notice_ask("Approve this request?");
+        r.expect_state(State::Speaking, false);
+        r.expect_saying("Approve this request?");
+        r.until_speech_done();
+        r.clock.advance(250);
+        r.expect_state(State::Asking, true);
+        r.clock.advance(20_000);
+        r.expect_state(State::Idle, false);
+        r.said_alone(NO_ANSWER, false);
+        r.nothing_more();
+    }
+
+    /// While the session is not resting it is not said, and whoever asked is told: no
+    /// answer will come.
+    #[test]
+    fn a_question_of_no_turn_is_not_said_unless_resting() {
+        let mut r = rig(Opts::default());
+        r.expect_state(State::Idle, false);
+        r.session.open();
+        r.expect_state(State::Listening, true);
+        r.session.notice_ask("Approve this request?");
+        assert_eq!(r.next(), SessionEvent::Unasked);
+        r.nothing_more();
+        assert!(r.speaker.said().is_empty());
+    }
+
+    /// One the speaker did not get whole is not asked: a yes must answer what was heard.
+    #[test]
+    fn a_question_of_no_turn_not_said_in_full_is_not_asked() {
+        let mut r = rig(Opts::default());
+        r.expect_state(State::Idle, false);
+        let long = format!("{}. Approve this request?", "word ".repeat(150).trim_end());
+        r.session.notice_ask(&long);
+        r.expect_state(State::Speaking, false);
+        r.until_speech_done();
+        r.clock.advance(250);
+        let mut next = r.next();
+        while matches!(next, SessionEvent::Saying { .. }) {
+            next = r.next();
+        }
+        assert_eq!(
+            next,
+            SessionEvent::Trouble {
+                message: QUESTION_CUT.into()
+            }
+        );
+        r.expect_state(State::Idle, false);
+        r.said_alone(QUESTION_CUT, false);
+        r.nothing_more();
     }
 
     #[test]

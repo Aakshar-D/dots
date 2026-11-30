@@ -501,6 +501,25 @@ export function VoiceSection({
           />
           <Label htmlFor="settings-voice-notices">Tell me aloud when something needs me</Label>
         </div>
+        <div className="flex flex-col gap-1">
+          <div className="flex items-center gap-2">
+            <Switch
+              id="settings-voice-ask-approvals"
+              checked={draft.voice_notices && draft.voice_ask_approvals}
+              disabled={!draft.voice_notices}
+              onCheckedChange={(voice_ask_approvals) => set({ voice_ask_approvals })}
+            />
+            <Label htmlFor="settings-voice-ask-approvals">
+              Ask me aloud about an approval, and listen for my answer
+            </Label>
+          </div>
+          <p className="text-xs text-muted-foreground">
+            Sage says what the sol wants to do and listens for a short while. Say the word
+            approve to allow it. A plain yes is not enough, since nobody woke Sage and it
+            may have been said to someone else. Anything else leaves it waiting in your
+            Inbox. Private approvals and long commands are never read aloud.
+          </p>
+        </div>
         <Field
           label="Tell me aloud when a sol finishes"
           htmlFor="settings-voice-done-notices"

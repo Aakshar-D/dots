@@ -640,3 +640,34 @@ The person's words: "when open sage is enlarged, what it's doing where it's goin
 - The UI keeps steps in the conversation (`talk`, `who: "step"`) between what was heard and the reply. The enlarged stage draws the steps in a row as one list: the newest one turns until the core says it is over (a `Step` with no text, sent at the turn's first streamed words, when a deed was carried out and before `SayEnd`) or the turn ends (any state but thinking and speaking); the others are ticked. A reply line does not end it: a line is shown when it is spoken, some time after it was written, so it can arrive after a step sent later. A step that arrives once the turn is over is not shown. A step that comes once the reply has begun is put above the reply, so a turn reads words, steps, reply, and the reply stays one entry. When the person goes on with a sentence, the steps taken for its first part go with that part. The conversation keeps its last 60 things said; steps are not counted. The list is `aria-live="off"`: steps are not read out. The small stage shows the step under way in its bottom line, in place of "Thinking…" and, while one is under way, of the speaking line. Steps are left out of **Copy all**.
 - Also for smoothness: the conversation glides to its newest entry (it jumps when less motion is asked for), a step fades in, and a `level` event that changes nothing no longer wakes the store's readers (up to 30 a second in silence).
 - Not changed: how a turn is heard, thought and spoken. The reply path already starts the CLI ahead of the request; no timing was changed here, and none was measured on a real microphone.
+
+### An approval asked about aloud (2026-11-30)
+
+The person, on a notice of an approval: "it needs my approval, and it is perfect, but I am unable to respond ... It should ask me in an efficient way, so that I can respond to the notification and it can take over and do the thing for me."
+
+Until now a notice said only "Research needs your approval." and Sage rested. To decide it by voice the person had to wake Sage and ask. With the new setting on, the notice of an approval is its question, and the answer is listened for.
+
+- **Setting**: `voice_ask_approvals` ("Ask me aloud about an approval, and listen for my answer"), off by default, used only with `voice_notices` on. It needs no restart. Off, nothing below happens and step 5 holds as written.
+- **What is asked**: the question "approve it" asks, built by `act::plan` from the record: "Research wants to use Bash on git status. Approve this request?". No model is asked. The step waits at the mind as `Waiting::Confirm`, exactly as after a spoken "approve it", so the yes is checked the same way: only a clear yes, against a fresh picture.
+- **This overturns one rule of step 5** for this case only: a notice "never says a tool, an input, a path". The rule stood because a notice is said with nobody having spoken, and because the wake spotter listens while it plays. What makes the confirmation question safe is kept, and three limits are added:
+  1. Only an approval the picture of the view holds: pending, not private, of this account and workspace. A private approval is still only counted.
+  2. Only one whose target is said in full (`on_screen` false). A long or cut target, or none, is never asked about unprompted: the plain notice is said. A yes is never asked on what was not heard.
+  3. Only a sol whose name a notice may say (`plain_name`), and only a question that does not sound like the wake or the stop phrase (`notices::may_be_asked`), since its target is words a sol chose.
+- **When**: at the moment a plain notice would be said: the session rests, the stage is closed, 30 seconds since the last notice, and it is the only thing waiting. A count ("Three things need you.") is never turned into questions.
+- **The session**: `Session::notice_ask` says a question that answers no turn and then listens as after any question (`After::Ask`, 20 seconds). Not resting, or with no speaker, it says nothing and sends `SessionEvent::Unasked`. Cut short, it is not asked (`QUESTION_CUT`).
+- **Nothing waits unless the question was heard whole.** The step is dropped when the session did not say it (`Unasked`), when it was cut off (the session listens: `Bridge::cut`), and when no answer came (the session rests: `Bridge::rested`). These are the paths a question of a turn already has.
+- **The answer**: yes approves. No, or anything that is not a clear yes, approves nothing: the approval stays in the Inbox. It is not denied; "deny it" after waking Sage does that.
+- **The visible sign**: the stage opens as Sage starts to speak and shows the confirm card and the Yes and No options, so the microphone is never open without it. A click answers as a spoken word does.
+- Not built: questions asked aloud for several approvals in a row, a spoken deny from the notice, and reading a sol question aloud to be answered.
+
+#### Changed after an independent review, before release (2026-11-30)
+
+The review found no way to approve without a click or a spoken answer after the whole question, but it showed that the answer was too easy to give by accident. Changed:
+
+- **Only the word passes it.** Nobody woke Sage for this question, and the microphone opens at a moment the sol chooses. A plain "yes", "yeah" or "do it" may have been said to a person in the room or on a call. A step asked this way (`Pending::unprompted`) is passed only by the step's own word, "approve" or "approve it" (`quick::own_yes`), or by a click. A plain yes is answered once with "For this one I need the word approve. Say approve, or no."; a second one drops the step.
+- **The question says so.** It ends "Say approve to allow it, or no to leave it." in place of "Approve this request?", and its options are Approve and No. Neither it nor the line that asks again ends in words that pass the step (`no_end_of_an_unprompted_question_passes_it`).
+- **The step waits later.** `Mind::offer` only makes the question. `Mind::await_offer` makes the step wait, called under the bridge's lock as the question goes to the session. Before, the step waited while the mind was still looking, and a sentence heard in that moment could have been taken for its answer.
+- **A turn that began meanwhile is left alone.** When the question cannot be asked after all, nothing is lapsed at the mind: there is no step to drop, and the person's own turn goes on.
+- **A stale rest does not drop the step.** A rest the session reported from before the asking is ignored for the question (`Inner::unspoken`).
+- **Not said, it is still told of.** When the session does not say the question (`Unasked`), the service marks the approval as not told of (`Notices::unsaid`), and its plain notice is said at a later rest.
+- Accepted as it is: a target that only sounds like the wake phrase but is spelt otherwise can still cut the question short. The step is dropped, and nothing is approved.

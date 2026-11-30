@@ -271,8 +271,9 @@ enum Rest {
     Off,
     /// The person speaks, Dot thinks or speaks, or a question or card shows.
     Busy,
-    /// Idle with nothing showing: a notice may be said through this session.
-    Resting(Arc<dyn SessionControl>),
+    /// Idle with nothing showing: a notice may be said through this session, and asked
+    /// through its bridge.
+    Resting(Arc<dyn SessionControl>, Arc<Bridge>),
 }
 
 /// The longest a `View` field may be, in bytes.
@@ -759,6 +760,14 @@ impl Service {
                 let me = self.me.clone();
                 bridge.on_rest(Arc::new(move || {
                     if let Some(me) = me.upgrade() {
+                        me.kick_notices();
+                    }
+                }));
+                // An approval's question was not said: its notice is said at a later rest.
+                let me = self.me.clone();
+                bridge.on_unasked(Arc::new(move |approval_id| {
+                    if let Some(me) = me.upgrade() {
+                        me.notices().unsaid(approval_id);
                         me.kick_notices();
                     }
                 }));
@@ -1385,7 +1394,7 @@ impl Service {
             (live.session.clone(), live.bridge.clone())
         };
         if bridge.at_rest() && session.state() == State::Idle {
-            Rest::Resting(session)
+            Rest::Resting(session, bridge)
         } else {
             Rest::Busy
         }
@@ -1401,15 +1410,30 @@ impl Service {
         let session = match self.rest() {
             Rest::Off => return self.clear_all_notices(),
             Rest::Busy => None,
-            Rest::Resting(session) => Some(session),
+            Rest::Resting(session, bridge) => Some((session, bridge)),
         };
+        // With "Ask me aloud about an approval" on, the notice of an approval is its
+        // question, and the answer is listened for.
+        let asks = self.lock().settings.voice_ask_approvals;
+        let ask = asks.then(|| super::notices::asked_about(&need)).flatten();
         let said = {
             let mut n = self.notices();
             n.arrived(need, session.is_some(), Instant::now())
                 .map(|line| (line, n.kind()))
         };
         match (said, session) {
-            (Some((line, kind)), Some(session)) => say_notice(session.as_ref(), &line, kind),
+            (Some((line, kind)), Some((session, bridge))) => {
+                let asked = match ask {
+                    Some(id) => bridge.offer(&id, super::notices::may_be_asked).await,
+                    None => false,
+                };
+                if asked {
+                    tracing::info!("voice: an approval was asked about aloud");
+                } else {
+                    // Not one to ask about, or it could not be asked: said as before.
+                    say_notice(session.as_ref(), &line, kind);
+                }
+            }
             // More waits, or the gap has not passed: counted at rest, or later.
             _ => self.notices_at_rest().await,
         }
@@ -1437,7 +1461,7 @@ impl Service {
         let session = match self.rest() {
             Rest::Off => return self.clear_all_notices(),
             Rest::Busy => None,
-            Rest::Resting(session) => Some(session),
+            Rest::Resting(session, _) => Some(session),
         };
         let mode = self.lock().settings.voice_done_notices;
         let said = {
@@ -1483,7 +1507,7 @@ impl Service {
         match self.rest() {
             Rest::Off => return self.clear_all_notices(),
             Rest::Busy => return,
-            Rest::Resting(_) => {}
+            Rest::Resting(..) => {}
         }
         if !self.notices_wanted() {
             self.clear_notices();
@@ -1504,7 +1528,7 @@ impl Service {
         let session = match self.rest() {
             Rest::Off => return self.clear_all_notices(),
             Rest::Busy => return,
-            Rest::Resting(session) => session,
+            Rest::Resting(session, _) => session,
         };
         let (said, wait) = {
             let mut n = self.notices();
@@ -1824,6 +1848,14 @@ impl MindPort for RuntimeMind {
 
     fn warm(&self) {
         self.0.open_dot().warm();
+    }
+
+    async fn offer(&self, approval_id: &str, view: &View) -> Option<dots_core::open_dot::Offer> {
+        self.0.open_dot().offer(&self.0, approval_id, view).await
+    }
+
+    fn await_offer(&self, offer: &dots_core::open_dot::Offer, view: &View) -> bool {
+        self.0.open_dot().await_offer(offer, view)
     }
 }
 
