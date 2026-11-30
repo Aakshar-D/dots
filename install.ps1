@@ -84,14 +84,23 @@ try { & {
         $ProgressPreference = $progress
     }
 
-    Write-Host 'Installing...'
     $arguments = @()
-    if ($env:SAGE_SILENT) { $arguments += '/S' }
-    if ($arguments.Count -gt 0) {
-        $installer = Start-Process -FilePath $file -ArgumentList $arguments -Wait -PassThru
+    if ($env:SAGE_SILENT) {
+        $arguments += '/S'
+        Write-Host 'Installing...'
     } else {
-        $installer = Start-Process -FilePath $file -Wait -PassThru
+        Write-Host 'The installer is open. Follow its steps; this window says when it is done.'
     }
+    if ($arguments.Count -gt 0) {
+        $installer = Start-Process -FilePath $file -ArgumentList $arguments -PassThru
+    } else {
+        $installer = Start-Process -FilePath $file -PassThru
+    }
+    # Waits for the installer alone. `Start-Process -Wait` also waits for every program the
+    # installer starts, and its last step opens Sage: this window then said nothing until Sage
+    # itself was closed. The handle is asked for now, or the exit code cannot be read later.
+    $null = $installer.Handle
+    $installer.WaitForExit()
     Remove-Item $file -ErrorAction SilentlyContinue
     if ($installer.ExitCode -ne 0) {
         throw "The installer ended with code $($installer.ExitCode). Sage may not be installed."
