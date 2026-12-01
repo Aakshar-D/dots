@@ -1221,6 +1221,10 @@
     "terminal_write",
     "terminal_resize",
     "terminal_close",
+    "lsp_servers",
+    "lsp_start",
+    "lsp_send",
+    "lsp_stop",
     "undo_run",
     "redo_run",
     "mark_reviewed",
@@ -5328,6 +5332,17 @@
           "window": "seven_day_opus"
         }
       ]
+    }
+  ],
+  "LspEvent": [
+    {
+      "id": "01J0LSP",
+      "kind": "message",
+      "message": "{}"
+    },
+    {
+      "id": "01J0LSP",
+      "kind": "exit"
     }
   ],
   "MakeRequest": [
@@ -14575,6 +14590,26 @@
     {
       "id": "-1001234567890",
       "name": "Client room"
+    }
+  ],
+  "ServerInfo": [
+    {
+      "found": true,
+      "id": "rust",
+      "languages": [
+        "rust"
+      ],
+      "name": "rust-analyzer"
+    },
+    {
+      "found": false,
+      "id": "typescript",
+      "languages": [
+        "javascript",
+        "typescript",
+        "tsx"
+      ],
+      "name": "TypeScript language server"
     }
   ],
   "Settings": {

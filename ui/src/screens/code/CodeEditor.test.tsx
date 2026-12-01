@@ -105,6 +105,18 @@ describe("the editor", () => {
     expect(editor().state.selection.main.head).toBe(13);
   });
 
+  it("takes language help for the shown document when it comes, and drops it when it goes", () => {
+    const { rerender, props, editor, type } = mount("one");
+    const help = EditorView.editorAttributes.of({ "data-helped": "yes" });
+    type(" two");
+    rerender(<CodeEditor {...props} docKey="a.md@0" keep={["a.md@0"]} help={help} />);
+    expect(editor().dom).toHaveAttribute("data-helped", "yes");
+    // The document is the same one: what was typed is still there.
+    expect(editor().state.doc.toString()).toBe("one two");
+    rerender(<CodeEditor {...props} docKey="a.md@0" keep={["a.md@0"]} help={null} />);
+    expect(editor().dom).not.toHaveAttribute("data-helped");
+  });
+
   it("saves on Ctrl+S", () => {
     const { editor, onSave } = mount("one");
     act(() => {

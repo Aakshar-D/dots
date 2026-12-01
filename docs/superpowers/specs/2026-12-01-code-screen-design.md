@@ -245,3 +245,67 @@ repository sees its own files by its own paths. With no repository, or no git, `
 - A deleted file has no row to mark; a renamed file is marked as git reports it.
 - No drag and drop in the tree, no copy, no multi-select.
 - The marks do not follow git by themselves between the moments listed above.
+
+## 8. Slice 5: language help
+
+Completions, problems, hover, signature help, go to definition, find references, rename and
+format, from a language server the app runs in the folder of the sol. It is off until the
+person presses **Language help** in the line under the editor.
+
+### 8.1 How it is built
+
+- CodeMirror has a client for the Language Server Protocol (`@codemirror/lsp-client`, MIT). It
+  speaks the protocol; the screen only gives it a transport (`ui/src/screens/code/lsp.ts`).
+- The core carries the messages (`crates/dots-core/src/code_lsp.rs`): it starts the server
+  with its stdin and stdout piped, puts the `Content-Length` header on what the screen sends,
+  and takes it off what the server answers.
+- Commands `lsp_servers`, `lsp_start`, `lsp_send`, `lsp_stop`; event `lsp` (`message`, `exit`).
+
+### 8.2 The servers
+
+A fixed list in the core. The screen can start no other program.
+
+| Server | Program looked for | For |
+|---|---|---|
+| rust-analyzer | `rust-analyzer` | Rust |
+| TypeScript language server | `typescript-language-server --stdio` | JavaScript, TypeScript |
+| Pyright | `pyright-langserver --stdio` | Python |
+| gopls | `gopls` | Go |
+
+Sage does not install them. A program is looked for on `PATH` and in the folders the usual
+installers use (`~/.cargo/bin`, `~/go/bin`, `~/.local/bin`, the npm and Bun global folders,
+Homebrew on a Mac). A server that is not found shows a disabled button that says which
+program is missing.
+
+### 8.3 Safety
+
+- A language server reads the project and may build or run parts of it: rust-analyzer runs
+  build scripts and procedural macros, as `cargo check` does. Opening a project with one is
+  as much a matter of trust as building it.
+- So the first start of a server in a folder since the app started is asked about in a native
+  dialog that names the server, the program and the folder. A no answers `cancelled` and
+  starts nothing.
+- The program is the one found for that server and the folder is the sol record's; the
+  webview chooses neither.
+- What a server shows in a hover or beside a completion is text from the project and its
+  libraries. Its HTML is cleaned before it is shown (`sanitizeHtml`): scripts, frames, styles,
+  event handlers and addresses other than `http`, `https` and `file` are taken out.
+- At most 4 servers at once; a message is at most 32 MB; a server that sends what is no
+  message is ended.
+
+### 8.4 The screen
+
+- **Language help** shows for a file whose language has a server. Pressed, it starts the
+  server; pressed again, it stops it. It stays on for the other files of that language.
+- Only the shown file is open on the server.
+- When the server ends by itself the button goes off and the screen says so.
+- Leaving the screen or picking another sol stops its servers.
+
+### 8.5 Not in slice 5
+
+- No debugger and no extensions: this is language help, not all of an IDE.
+- Sage does not install or update the servers, and has no setting for another program or for
+  a server's own options.
+- Problems show in the open file only; there is no list of the problems of the whole project.
+- Go to definition in another file is not followed into that file.
+- A server does not outlive the Code screen, so a large project is read again each time.

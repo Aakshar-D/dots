@@ -1,11 +1,13 @@
 // The Code screen (code screen spec): a sol's folder as a file tree, its files in tabs, and an
 // editor; and the changes of the sol's runs that wait for review, each file as a diff. Paths
 // are relative to the sol's folder; the core refuses any that leads out of it.
+import type { Extension } from "@codemirror/state";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { cn } from "cn";
 import { FileCode, RefreshCw, Save, SquareTerminal, X } from "lucide-react";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Navigate, useBlocker, useNavigate, useParams } from "react-router";
+import { toast } from "sonner";
 
 import { CommandError, commands, toCommandError } from "@/api/commands";
 import type { CodeSide, Dot, GitMark } from "@/api/types";
@@ -24,6 +26,7 @@ import {
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { NativeSelect, NativeSelectOption } from "@/components/ui/native-select";
+import { notifyError } from "@/lib/notify";
 import { keys } from "@/lib/query";
 
 import { ChangesPanel, diffId } from "./ChangesPanel";
@@ -31,6 +34,7 @@ import { CodeEditor, type EditorHandle } from "./CodeEditor";
 import { DiffEditor, type DiffLayout } from "./DiffEditor";
 import { FileTree, type TreeChange } from "./FileTree";
 import { languageLabel, languageOf } from "./languages";
+import { type HelpSession, serverFor, startHelp } from "./lsp";
 import { SearchPanel } from "./SearchPanel";
 import { TerminalPanel } from "./TerminalPanel";
 
@@ -356,6 +360,73 @@ function Workbench(props: {
     setGoto((now) => ({ id: path, line, column, n: (now?.n ?? 0) + 1 }));
   }
 
+  // Language help: a language server for the language of the open file, started on request.
+  const servers = useQuery({
+    queryKey: ["code", "lsp-servers"],
+    queryFn: commands.lspServers,
+    staleTime: Infinity,
+  });
+  /// The servers running for this sol, by server id.
+  const sessions = useRef(new Map<string, HelpSession>());
+  const [helping, setHelping] = useState<string[]>([]);
+  const [startingHelp, setStartingHelp] = useState(false);
+  /// The help of each document, made once: a new one would open the file on the server again.
+  const helps = useRef(new Map<string, Extension | null>());
+  const here = useRef(true);
+  useEffect(() => {
+    here.current = true;
+    const running = sessions.current;
+    return () => {
+      here.current = false;
+      for (const session of running.values()) session.stop();
+      running.clear();
+    };
+  }, []);
+  const server = fileTab ? serverFor(fileTab.path, servers.data ?? []) : null;
+  const helpOn = server !== null && helping.includes(server.id);
+
+  function helpEnded(id: string) {
+    sessions.current.delete(id);
+    helps.current.clear();
+    setHelping((now) => now.filter((s) => s !== id));
+  }
+
+  /// Starts the server of the open file, or stops it. The app asks before the first start.
+  async function toggleHelp() {
+    if (!server || startingHelp) return;
+    const running = sessions.current.get(server.id);
+    if (running) {
+      running.stop();
+      helpEnded(server.id);
+      return;
+    }
+    setStartingHelp(true);
+    try {
+      const session = await startHelp(dot.id, server, dot.workdir, () => {
+        helpEnded(server.id);
+        toast.info(`${server.name} ended.`);
+      });
+      // The screen was left while the person was asked: the server is not wanted any more.
+      if (!here.current) return session.stop();
+      sessions.current.set(server.id, session);
+      helps.current.clear();
+      setHelping((now) => [...now, server.id]);
+    } catch (e) {
+      const error = e instanceof CommandError ? e : toCommandError(e);
+      if (error.kind !== "cancelled") notifyError(error);
+    } finally {
+      if (here.current) setStartingHelp(false);
+    }
+  }
+
+  let help: Extension | null = null;
+  if (fileTab && key && server && helpOn && showing) {
+    if (!helps.current.has(key)) {
+      helps.current.set(key, sessions.current.get(server.id)?.extensionFor(fileTab.path) ?? null);
+    }
+    help = helps.current.get(key) ?? null;
+  }
+
   const isDirty = fileTab !== null && dirty.includes(fileTab.id);
   const mine = trouble && fileTab && trouble.id === fileTab.id ? trouble : null;
   const closingTab = tabs.find((t) => t.id === closing) ?? null;
@@ -512,6 +583,7 @@ function Workbench(props: {
                     ? { key: key!, line: goto.line, column: goto.column, n: goto.n }
                     : null
                 }
+                help={help}
               />
             </div>
           )}
@@ -522,6 +594,24 @@ function Workbench(props: {
               {fileTab.path}
             </span>
             <span>{languageLabel(languageOf(fileTab.path))}</span>
+            {server && (
+              <Button
+                variant={helpOn ? "secondary" : "outline"}
+                size="xs"
+                aria-pressed={helpOn}
+                disabled={!server.found || startingHelp}
+                title={
+                  !server.found
+                    ? `${server.name} is not installed on this PC.`
+                    : helpOn
+                      ? `${server.name} is running. Press to stop it.`
+                      : `Completions and problems from ${server.name}.`
+                }
+                onClick={() => void toggleHelp()}
+              >
+                Language help
+              </Button>
+            )}
             <span role="status">{saving ? "Saving…" : isDirty ? "Not saved" : "Saved"}</span>
             <Button
               variant="outline"

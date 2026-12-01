@@ -192,6 +192,10 @@ command_list![
     terminal_write,
     terminal_resize,
     terminal_close,
+    lsp_servers,
+    lsp_start,
+    lsp_send,
+    lsp_stop,
     undo_run,
     redo_run,
     mark_reviewed,
@@ -540,7 +544,8 @@ pub fn run() {
     // The dot the webview reports as open (needs-you spec section 5), for `viewing::apply`.
     let mut builder = tauri::Builder::default()
         .manage(viewing::Reported::default())
-        .manage(terminal::Terminals::default());
+        .manage(terminal::Terminals::default())
+        .manage(dots_core::code_lsp::LspServers::default());
     // Must be registered first: a second launch only focuses the running app. An instance
     // with its own data folder does not take part (`startup::single_instance`).
     if startup::single_instance(std::env::var_os(startup::DATA_DIR_ENV)) {
