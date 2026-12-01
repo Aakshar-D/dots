@@ -157,7 +157,10 @@ export function ImportAgentsDialog({ onClose }: { onClose: () => void }) {
         {places.length > 0 && (
           <ul aria-label="Added places" className="flex flex-col gap-1 text-xs">
             {places.map((place) => {
-              const found = agents.filter((agent) => agent.project === place).length;
+              // A file listed under another place (it was found there first) still counts.
+              const found = agents.filter(
+                (agent) => agent.project === place || agent.path.startsWith(place),
+              ).length;
               return (
                 <li key={place} className="flex items-center gap-2">
                   <span className="min-w-0 flex-1 truncate" title={place}>
