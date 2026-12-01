@@ -4,6 +4,7 @@ use std::time::Duration;
 
 use tokio::process::Command;
 
+use crate::code_files::{CodeSide, FileSides, MAX_FILE_BYTES};
 use crate::model::{Dot, FileDiff, FileStatus, Run, WorkspaceMode, WorktreeDiff};
 use crate::{Error, Result};
 
@@ -239,6 +240,38 @@ pub async fn diff(path: &Path, base_commit: &str) -> Result<WorktreeDiff> {
         truncated,
         exists: true,
     })
+}
+
+/// The file `rel` of the worktree at `path` as it was at `base_commit` and as it is on disk
+/// now, for the Code screen: a file the commit does not have is absent before, a file not on
+/// disk is absent after. `rel` is relative to the worktree and may not lead out of it.
+pub async fn file_sides(path: &Path, base_commit: &str, rel: &str) -> Result<FileSides> {
+    crate::code_files::check_relative(rel)?;
+    let spec = format!("{base_commit}:{}", rel.replace("\\", "/"));
+    // The size first: a large blob is named, not read.
+    let before = match git(path, &["cat-file", "-s", &spec]).await {
+        Err(_) => CodeSide::Absent,
+        Ok(size) if size.parse::<u64>().unwrap_or(u64::MAX) > MAX_FILE_BYTES => CodeSide::TooLarge,
+        Ok(_) => {
+            let mut cmd = Command::new("git");
+            cmd.arg("-C")
+                .arg(path)
+                .args(["cat-file", "blob", &spec])
+                .kill_on_drop(true);
+            crate::proc::hide_window(&mut cmd);
+            let out = cmd.output().await?;
+            if out.status.success() {
+                CodeSide::of(out.stdout)
+            } else {
+                CodeSide::Absent
+            }
+        }
+    };
+    let (root, rel) = (path.to_path_buf(), rel.to_string());
+    let after = tokio::task::spawn_blocking(move || CodeSide::on_disk(&root, &rel))
+        .await
+        .map_err(|e| Error::Other(format!("reading the file failed: {e}")))??;
+    Ok(FileSides { before, after })
 }
 
 /// Clears the patches of the files past `MAX_DIFF_BYTES` of patch text, in order; `true` when

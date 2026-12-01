@@ -1178,6 +1178,7 @@
     "code_list",
     "code_read",
     "code_write",
+    "run_file_sides",
     "undo_run",
     "redo_run",
     "mark_reviewed",
@@ -3433,6 +3434,34 @@
     {
       "name": "PATH",
       "set": true
+    }
+  ],
+  "FileSides": [
+    {
+      "after": {
+        "state": "text",
+        "text": "new\n"
+      },
+      "before": {
+        "state": "text",
+        "text": "old\n"
+      }
+    },
+    {
+      "after": {
+        "state": "binary"
+      },
+      "before": {
+        "state": "absent"
+      }
+    },
+    {
+      "after": {
+        "state": "absent"
+      },
+      "before": {
+        "state": "too_large"
+      }
     }
   ],
   "FollowUp": [

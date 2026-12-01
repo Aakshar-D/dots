@@ -56,6 +56,70 @@ pub struct CodeSaved {
     pub stamp: String,
 }
 
+/// One side of a changed file, for the Code screen's diff: the file before a run, or after it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum CodeSide {
+    Text {
+        text: String,
+    },
+    /// No file on this side: the run added it, or deleted it.
+    Absent,
+    /// Not UTF-8 text.
+    Binary,
+    /// Over [`MAX_FILE_BYTES`].
+    TooLarge,
+}
+
+/// A file a run changed, as it was before the run and as the run left it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FileSides {
+    pub before: CodeSide,
+    pub after: CodeSide,
+}
+
+impl CodeSide {
+    /// A file's bytes as a side of a diff.
+    pub fn of(bytes: Vec<u8>) -> CodeSide {
+        if bytes.len() as u64 > MAX_FILE_BYTES {
+            return CodeSide::TooLarge;
+        }
+        if bytes.iter().take(BINARY_PROBE).any(|b| *b == 0) {
+            return CodeSide::Binary;
+        }
+        match String::from_utf8(bytes) {
+            Ok(text) => CodeSide::Text { text },
+            Err(_) => CodeSide::Binary,
+        }
+    }
+
+    /// The file `rel` of `root` as it is on disk now; absent when it is not there.
+    pub fn on_disk(root: &Path, rel: &str) -> Result<CodeSide> {
+        match read(root, rel) {
+            Ok(CodeFile::Text { text, .. }) => Ok(CodeSide::Text { text }),
+            Ok(CodeFile::Binary { .. }) => Ok(CodeSide::Binary),
+            Ok(CodeFile::TooLarge { .. }) => Ok(CodeSide::TooLarge),
+            Err(Error::NotFound(_)) => Ok(CodeSide::Absent),
+            Err(e) => Err(e),
+        }
+    }
+}
+
+/// Refuses a path that is not a plain relative one: a parent (`..`), a drive, an absolute
+/// path, a colon. What `resolve` checks before it looks at the disk, for a path that is
+/// looked up somewhere else (in a commit).
+pub fn check_relative(rel: &str) -> Result<()> {
+    let plain = Path::new(rel)
+        .components()
+        .all(|part| matches!(part, Component::Normal(_) | Component::CurDir));
+    if rel.is_empty() || rel.contains(':') || rel.contains('\0') || !plain {
+        return Err(Error::Invalid(format!(
+            "{rel} is not a path inside the folder"
+        )));
+    }
+    Ok(())
+}
+
 /// The folder as the file system names it, or why it cannot be opened.
 fn root_of(root: &Path) -> Result<PathBuf> {
     if root.as_os_str().is_empty() {

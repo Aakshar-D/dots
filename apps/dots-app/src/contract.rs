@@ -16,7 +16,7 @@ use dots_core::checkpoint::{
 };
 use dots_core::claude_agents::{AgentImport, AgentSourceKind, ImportFailure, ScannedAgent};
 use dots_core::claude_usage::{ClaudeBlock, ClaudeProject, ClaudeScan, ClaudeTotals, ClaudeUsage};
-use dots_core::code_files::{CodeEntry, CodeFile, CodeListing, CodeSaved};
+use dots_core::code_files::{CodeEntry, CodeFile, CodeListing, CodeSaved, CodeSide, FileSides};
 use dots_core::context::Document;
 use dots_core::engine::EngineEvent;
 use dots_core::events::RuntimeEvent;
@@ -1741,6 +1741,24 @@ pub fn samples() -> Value {
     samples["CodeSaved"] = to(CodeSaved {
         stamp: "1760011260000000000-9".into(),
     });
+    samples["FileSides"] = to(vec![
+        FileSides {
+            before: CodeSide::Text {
+                text: "old\n".into(),
+            },
+            after: CodeSide::Text {
+                text: "new\n".into(),
+            },
+        },
+        FileSides {
+            before: CodeSide::Absent,
+            after: CodeSide::Binary,
+        },
+        FileSides {
+            before: CodeSide::TooLarge,
+            after: CodeSide::Absent,
+        },
+    ]);
     samples["RunChanges"] = to(run_changes());
     samples["RunChangesNone"] = to(None::<RunChanges>);
     samples["RunChangesUnavailable"] = to(RunChanges {

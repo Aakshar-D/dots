@@ -2,7 +2,7 @@
 // keeps every other tab's, with its undo history, cursor and scroll, until its tab is closed.
 import { indentWithTab } from "@codemirror/commands";
 import { syntaxHighlighting } from "@codemirror/language";
-import { Compartment, EditorState, type Text } from "@codemirror/state";
+import { Compartment, EditorState, type Extension, type Text } from "@codemirror/state";
 import { EditorView, keymap } from "@codemirror/view";
 import { classHighlighter } from "@lezer/highlight";
 import { basicSetup } from "codemirror";
@@ -39,7 +39,6 @@ const language = new Compartment();
 /// colours of the code itself are in index.css (`.tok-…`).
 const theme = EditorView.theme({
   "&": {
-    height: "100%",
     fontSize: "13px",
     color: "var(--foreground)",
     backgroundColor: "var(--card)",
@@ -102,6 +101,11 @@ const theme = EditorView.theme({
     border: "1px solid var(--border)",
   },
 });
+
+/// How every editor of the Code screen looks: the theme and the colours of the code.
+export const look: Extension = [theme, syntaxHighlighting(classHighlighter)];
+/// The editor fills its place and scrolls inside it.
+const fill = EditorView.theme({ "&": { height: "100%" } });
 
 /// `docKey` names the document to show; a key not seen before starts from `text`, and `text`
 /// is not read again for it. `name` is the file's name, for its language and the editor's
@@ -181,8 +185,8 @@ export function CodeEditor(props: {
           ]),
           basicSetup,
           language.of([]),
-          theme,
-          syntaxHighlighting(classHighlighter),
+          look,
+          fill,
           EditorView.contentAttributes.of({ "aria-label": `Editor, ${name}` }),
           EditorView.updateListener.of((update) => {
             const mine = docs.current.get(docKey);

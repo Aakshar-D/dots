@@ -1,13 +1,14 @@
 // The Code screen (code screen spec): a sol's folder as a file tree, its files in tabs, and an
-// editor. Paths are relative to the sol's folder; the core refuses any that leads out of it.
+// editor; and the changes of the sol's runs that wait for review, each file as a diff. Paths
+// are relative to the sol's folder; the core refuses any that leads out of it.
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { cn } from "cn";
 import { FileCode, RefreshCw, Save, X } from "lucide-react";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { Navigate, useBlocker, useNavigate, useParams } from "react-router";
 
 import { CommandError, commands, toCommandError } from "@/api/commands";
-import type { Dot } from "@/api/types";
+import type { CodeSide, Dot } from "@/api/types";
 import { EmptyState } from "@/components/EmptyState";
 import { ErrorNote } from "@/components/ErrorNote";
 import {
@@ -20,11 +21,14 @@ import {
   AlertDialogHeader,
   AlertDialogTitle,
 } from "@/components/ui/alert-dialog";
+import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { NativeSelect, NativeSelectOption } from "@/components/ui/native-select";
 import { keys } from "@/lib/query";
 
+import { ChangesPanel, diffId } from "./ChangesPanel";
 import { CodeEditor, type EditorHandle } from "./CodeEditor";
+import { DiffEditor, type DiffLayout } from "./DiffEditor";
 import { FileTree } from "./FileTree";
 import { languageLabel, languageOf } from "./languages";
 
@@ -120,19 +124,25 @@ export default function CodeScreen() {
   );
 }
 
-/// An open file. `version` grows when the file is read from disk again, which starts its
-/// document afresh.
-type Tab = { path: string; version: number };
+/// An open tab: a file of the folder (`run` null, `id` its path), or a run's change to a file,
+/// shown as a diff. `version` is new each time a file is opened or read from disk again, which
+/// starts its document afresh.
+type Tab = { id: string; path: string; version: number; run: string | null };
 
-const tabKey = (tab: Tab) => `${tab.path}@${tab.version}`;
+const tabKey = (tab: Tab) => `${tab.id}@${tab.version}`;
+
+/// What a tab is called: a diff says that it is one.
+const tabName = (tab: Tab) => (tab.run ? `${baseName(tab.path)} (changes)` : baseName(tab.path));
 
 /// What stopped a save: the file changed on disk (`conflict`), or anything else.
-type Trouble = { path: string; conflict: boolean; message: string };
+type Trouble = { id: string; conflict: boolean; message: string };
 
 function Workbench({ dot, onUnsaved }: { dot: Dot; onUnsaved: (count: number) => void }) {
   const [tabs, setTabs] = useState<Tab[]>([]);
   const [active, setActive] = useState<string | null>(null);
-  /// The paths with changes that are not saved.
+  /// The left pane: the folder's files, or the changes of the runs that wait for review.
+  const [pane, setPane] = useState<"files" | "changes">("files");
+  /// The ids of the file tabs with changes that are not saved.
   const [dirty, setDirty] = useState<string[]>([]);
   const [saving, setSaving] = useState(false);
   const [trouble, setTrouble] = useState<Trouble | null>(null);
@@ -155,12 +165,17 @@ function Workbench({ dot, onUnsaved }: { dot: Dot; onUnsaved: (count: number) =>
     shown?.scrollIntoView?.({ block: "nearest", inline: "nearest" });
   }, [active, tabs.length]);
 
-  const tab = tabs.find((t) => t.path === active) ?? null;
-  const key = tab ? tabKey(tab) : null;
+  // The sol's runs that wait for review, as the Inbox lists them.
+  const inbox = useQuery({ queryKey: keys.inbox, queryFn: commands.inbox });
+  const reviews = (inbox.data?.review_runs ?? []).filter((run) => run.dot_id === dot.id);
+
+  const tab = tabs.find((t) => t.id === active) ?? null;
+  const fileTab = tab && !tab.run ? tab : null;
+  const key = fileTab ? tabKey(fileTab) : null;
   const file = useQuery({
-    queryKey: [...keys.codeFile(dot.id, tab?.path ?? ""), tab?.version ?? 0],
-    queryFn: () => commands.codeRead(dot.id, tab!.path),
-    enabled: tab !== null,
+    queryKey: [...keys.codeFile(dot.id, fileTab?.path ?? ""), fileTab?.version ?? 0],
+    queryFn: () => commands.codeRead(dot.id, fileTab!.path),
+    enabled: fileTab !== null,
     // The editor holds the file from here on; only Reload reads it again.
     staleTime: Infinity,
     gcTime: Infinity,
@@ -169,8 +184,8 @@ function Workbench({ dot, onUnsaved }: { dot: Dot; onUnsaved: (count: number) =>
   // every tab's document, and what was typed in them would go with it.
   const held = useRef<{ key: string; name: string; text: string } | null>(null);
   const showing = key !== null && file.data?.state === "text";
-  if (tab && showing && file.data?.state === "text") {
-    held.current = { key: key!, name: baseName(tab.path), text: file.data.text };
+  if (fileTab && showing && file.data?.state === "text") {
+    held.current = { key: key!, name: baseName(fileTab.path), text: file.data.text };
   }
   if (tabs.length === 0) held.current = null;
   // A document's first read gives its stamp. A later read of the same document (its cached
@@ -183,68 +198,109 @@ function Workbench({ dot, onUnsaved }: { dot: Dot; onUnsaved: (count: number) =>
   const serial = useRef(0);
 
   function open(path: string) {
-    if (!tabs.some((t) => t.path === path)) {
-      setTabs([...tabs, { path, version: serial.current++ }]);
+    if (!tabs.some((t) => t.id === path)) {
+      setTabs([...tabs, { id: path, path, version: serial.current++, run: null }]);
     }
     setActive(path);
   }
 
-  function close(path: string) {
-    const at = tabs.findIndex((t) => t.path === path);
+  function openDiff(runId: string, path: string) {
+    const id = diffId(runId, path);
+    if (!tabs.some((t) => t.id === id)) {
+      setTabs([...tabs, { id, path, version: serial.current++, run: runId }]);
+    }
+    setActive(id);
+  }
+
+  function close(id: string) {
+    const at = tabs.findIndex((t) => t.id === id);
     if (at < 0) return;
-    const rest = tabs.filter((t) => t.path !== path);
+    const rest = tabs.filter((t) => t.id !== id);
     stamps.current.delete(tabKey(tabs[at]!));
     setTabs(rest);
-    setDirty((now) => now.filter((p) => p !== path));
-    setTrouble((now) => (now?.path === path ? null : now));
-    if (active === path) setActive((rest[at] ?? rest[at - 1])?.path ?? null);
+    setDirty((now) => now.filter((p) => p !== id));
+    setTrouble((now) => (now?.id === id ? null : now));
+    if (active === id) setActive((rest[at] ?? rest[at - 1])?.id ?? null);
   }
 
   function onDirty(docKey: string, isDirty: boolean) {
-    const path = docKey.slice(0, docKey.lastIndexOf("@"));
+    const id = docKey.slice(0, docKey.lastIndexOf("@"));
     setDirty((now) => {
-      const without = now.filter((p) => p !== path);
-      return isDirty ? [...without, path] : without;
+      const without = now.filter((p) => p !== id);
+      return isDirty ? [...without, id] : without;
     });
   }
 
-  /// Saves the open tab. `overwrite` writes over a file that changed on disk.
+  /// Saves the open file. `overwrite` writes over a file that changed on disk.
   async function save(overwrite = false) {
-    if (!tab || !key || saving) return;
+    if (!fileTab || !key || saving) return;
     const text = editor.current?.text(key);
     if (text == null) return;
     setSaving(true);
     try {
       const stamp = overwrite ? null : (stamps.current.get(key) ?? null);
-      const saved = await commands.codeWrite(dot.id, tab.path, text, stamp);
+      const saved = await commands.codeWrite(dot.id, fileTab.path, text, stamp);
       stamps.current.set(key, saved.stamp);
       editor.current?.markSaved(key);
       setTrouble(null);
     } catch (e) {
       const error = e instanceof CommandError ? e : toCommandError(e);
-      setTrouble({ path: tab.path, conflict: error.kind === "conflict", message: error.message });
+      setTrouble({ id: fileTab.id, conflict: error.kind === "conflict", message: error.message });
     } finally {
       setSaving(false);
     }
   }
 
-  /// Reads the open tab's file from disk again; what was typed in it is dropped.
+  /// Reads the open file from disk again; what was typed in it is dropped.
   function reload() {
-    if (!tab) return;
-    stamps.current.delete(tabKey(tab));
+    if (!fileTab) return;
+    stamps.current.delete(tabKey(fileTab));
     const version = serial.current++;
-    setTabs((now) => now.map((t) => (t.path === tab.path ? { ...t, version } : t)));
-    setDirty((now) => now.filter((p) => p !== tab.path));
+    setTabs((now) => now.map((t) => (t.id === fileTab.id ? { ...t, version } : t)));
+    setDirty((now) => now.filter((p) => p !== fileTab.id));
     setTrouble(null);
   }
 
-  const isDirty = tab !== null && dirty.includes(tab.path);
-  const mine = trouble && tab && trouble.path === tab.path ? trouble : null;
+  const isDirty = fileTab !== null && dirty.includes(fileTab.id);
+  const mine = trouble && fileTab && trouble.id === fileTab.id ? trouble : null;
+  const closingTab = tabs.find((t) => t.id === closing) ?? null;
 
   return (
     <div className="flex min-h-0 flex-1">
       <aside className="flex w-56 shrink-0 flex-col border-r bg-card/40">
-        <FileTree dotId={dot.id} active={active} onOpen={open} />
+        <div className="flex shrink-0 gap-1 border-b p-1">
+          {(["files", "changes"] as const).map((which) => (
+            <button
+              key={which}
+              type="button"
+              aria-pressed={pane === which}
+              aria-label={
+                which === "changes" && reviews.length > 0
+                  ? `Changes, ${reviews.length} ${reviews.length === 1 ? "run" : "runs"} to review`
+                  : undefined
+              }
+              onClick={() => setPane(which)}
+              className={cn(
+                "flex flex-1 items-center justify-center gap-1.5 rounded-md px-2 py-1 text-[13px] focus-visible:outline-2 focus-visible:outline-ring",
+                pane === which
+                  ? "bg-accent font-medium text-accent-foreground"
+                  : "text-muted-foreground hover:bg-accent",
+              )}
+            >
+              {which === "files" ? "Files" : "Changes"}
+              {which === "changes" && reviews.length > 0 && (
+                <Badge className="h-4 min-w-4 bg-needs px-1 text-[10px] text-needs-foreground">
+                  {reviews.length}
+                </Badge>
+              )}
+            </button>
+          ))}
+        </div>
+        {pane === "files" ? (
+          <FileTree dotId={dot.id} active={fileTab?.id ?? null} onOpen={open} />
+        ) : (
+          <ChangesPanel runs={reviews} active={active} onOpen={openDiff} />
+        )}
       </aside>
       <section aria-label="Editor" className="flex min-w-0 flex-1 flex-col">
         {tabs.length > 0 && (
@@ -255,12 +311,12 @@ function Workbench({ dot, onUnsaved }: { dot: Dot; onUnsaved: (count: number) =>
             className="no-scrollbar flex shrink-0 overflow-x-auto border-b bg-card/40"
           >
             {tabs.map((t) => {
-              const selected = t.path === active;
-              const changed = dirty.includes(t.path);
-              const name = baseName(t.path);
+              const selected = t.id === active;
+              const changed = dirty.includes(t.id);
+              const name = tabName(t);
               return (
                 <div
-                  key={t.path}
+                  key={t.id}
                   className={cn(
                     "flex shrink-0 items-center border-r text-[13px]",
                     selected ? "bg-card text-foreground" : "text-muted-foreground hover:bg-accent",
@@ -272,7 +328,7 @@ function Workbench({ dot, onUnsaved }: { dot: Dot; onUnsaved: (count: number) =>
                     aria-selected={selected}
                     aria-label={changed ? `${name}, not saved` : name}
                     title={t.path}
-                    onClick={() => setActive(t.path)}
+                    onClick={() => setActive(t.id)}
                     className="flex items-center gap-1.5 py-1.5 pr-1 pl-3 focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring"
                   >
                     {name}
@@ -282,7 +338,7 @@ function Workbench({ dot, onUnsaved }: { dot: Dot; onUnsaved: (count: number) =>
                     type="button"
                     aria-label={`Close ${name}`}
                     title="Close"
-                    onClick={() => (changed ? setClosing(t.path) : close(t.path))}
+                    onClick={() => (changed ? setClosing(t.id) : close(t.id))}
                     className="mr-1 flex size-5 items-center justify-center rounded-sm hover:bg-muted focus-visible:outline-2 focus-visible:outline-ring"
                   >
                     <X aria-hidden className="size-3" />
@@ -299,7 +355,7 @@ function Workbench({ dot, onUnsaved }: { dot: Dot; onUnsaved: (count: number) =>
           >
             <span className="min-w-0 flex-1">
               {mine.conflict
-                ? `${baseName(mine.path)} changed on disk since you opened it. Your changes are not saved.`
+                ? `${baseName(fileTab!.path)} changed on disk since you opened it. Your changes are not saved.`
                 : `Not saved: ${mine.message}`}
             </span>
             {mine.conflict && (
@@ -319,6 +375,8 @@ function Workbench({ dot, onUnsaved }: { dot: Dot; onUnsaved: (count: number) =>
             <div className="p-6">
               <EmptyState icon={FileCode}>Pick a file on the left to open it.</EmptyState>
             </div>
+          ) : tab.run ? (
+            <DiffPane key={tab.id} runId={tab.run} path={tab.path} />
           ) : file.isPending ? (
             <p className="p-6 text-muted-foreground">Loading…</p>
           ) : file.isError ? (
@@ -349,12 +407,12 @@ function Workbench({ dot, onUnsaved }: { dot: Dot; onUnsaved: (count: number) =>
             </div>
           )}
         </div>
-        {tab && file.data?.state === "text" && (
+        {fileTab && file.data?.state === "text" && (
           <footer className="flex shrink-0 items-center gap-3 border-t px-3 py-1 text-xs text-muted-foreground">
-            <span className="min-w-0 flex-1 truncate" title={tab.path}>
-              {tab.path}
+            <span className="min-w-0 flex-1 truncate" title={fileTab.path}>
+              {fileTab.path}
             </span>
-            <span>{languageLabel(languageOf(tab.path))}</span>
+            <span>{languageLabel(languageOf(fileTab.path))}</span>
             <span role="status">{saving ? "Saving…" : isDirty ? "Not saved" : "Saved"}</span>
             <Button
               variant="outline"
@@ -374,8 +432,8 @@ function Workbench({ dot, onUnsaved }: { dot: Dot; onUnsaved: (count: number) =>
           <AlertDialogHeader>
             <AlertDialogTitle>Close without saving?</AlertDialogTitle>
             <AlertDialogDescription>
-              {closing ? baseName(closing) : "This file"} has changes that are not saved. They are
-              lost if you close it.
+              {closingTab ? baseName(closingTab.path) : "This file"} has changes that are not
+              saved. They are lost if you close it.
             </AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>
@@ -391,6 +449,85 @@ function Workbench({ dot, onUnsaved }: { dot: Dot; onUnsaved: (count: number) =>
           </AlertDialogFooter>
         </AlertDialogContent>
       </AlertDialog>
+    </div>
+  );
+}
+
+/// Why a side of a diff is not shown, or null when it can be.
+function unshown(side: CodeSide): string | null {
+  if (side.state === "binary") return "is not a text file";
+  if (side.state === "too_large") return "is over 2 MB";
+  return null;
+}
+
+/// Narrower than this, a diff starts as one column.
+const SIDE_BY_SIDE_MIN = 640;
+
+/// A run's change to one file: before the run on the left, after it on the right, or the two
+/// in one column. Read only.
+function DiffPane({ runId, path }: { runId: string; path: string }) {
+  const sides = useQuery({
+    queryKey: ["code", "sides", runId, path],
+    queryFn: () => commands.runFileSides(runId, path),
+  });
+  const box = useRef<HTMLDivElement>(null);
+  const [layout, setLayout] = useState<DiffLayout>("side");
+  useLayoutEffect(() => {
+    const width = box.current?.clientWidth ?? 0;
+    if (width > 0 && width < SIDE_BY_SIDE_MIN) setLayout("inline");
+  }, []);
+  const name = baseName(path);
+
+  let body;
+  let what = "";
+  if (sides.isPending) {
+    body = <p className="p-6 text-muted-foreground">Loading…</p>;
+  } else if (sides.isError) {
+    body = (
+      <div className="p-6">
+        <ErrorNote error={sides.error} />
+      </div>
+    );
+  } else {
+    const { before, after } = sides.data;
+    const why = unshown(before) ?? unshown(after);
+    what =
+      before.state === "absent"
+        ? "The run added this file."
+        : after.state === "absent"
+          ? "The run deleted this file."
+          : "Before the run, and after it.";
+    body = why ? (
+      <p className="p-6 text-muted-foreground">
+        {name} {why}, so its changes are not shown here.
+      </p>
+    ) : (
+      <div className="min-h-0 flex-1 overflow-auto">
+        <DiffEditor
+          name={name}
+          before={before.state === "text" ? before.text : ""}
+          after={after.state === "text" ? after.text : ""}
+          layout={layout}
+        />
+      </div>
+    );
+  }
+  return (
+    <div ref={box} className="absolute inset-0 flex flex-col">
+      <div className="flex shrink-0 items-center gap-3 border-b px-3 py-1 text-xs text-muted-foreground">
+        <span className="min-w-0 flex-1 truncate" title={path}>
+          {path}
+        </span>
+        <span>{what}</span>
+        <Button
+          variant="outline"
+          size="xs"
+          onClick={() => setLayout(layout === "side" ? "inline" : "side")}
+        >
+          {layout === "side" ? "One column" : "Side by side"}
+        </Button>
+      </div>
+      {body}
     </div>
   );
 }
