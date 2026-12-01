@@ -14,6 +14,7 @@ use crate::approvals::{ApprovalHub, DecideEffect};
 use crate::checkins::CheckIns;
 use crate::checkpoint::{ChangesPreview, Checkpoints, RunChanges, UndoOutcome};
 use crate::code_files::{CodeFile, CodeListing, CodeSaved, FileSides};
+use crate::code_work::{CodeStatus, Doomed, SearchResults};
 use crate::dot_admin::{DotAdmin, DotAdminParts};
 use crate::engine::claude::args::resolve_claude;
 use crate::engine::claude::{cli_version, ClaudeEngine};
@@ -1694,6 +1695,74 @@ impl Runtime {
         tokio::task::spawn_blocking(move || crate::code_files::list(&root, &dir))
             .await
             .map_err(|e| Error::Other(format!("listing the folder failed: {e}")))?
+    }
+
+    /// Runs `work` on the folder of the sol, off the async threads.
+    async fn code_work<T: Send + 'static>(
+        &self,
+        dot_id: &str,
+        work: impl FnOnce(&Path) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        let root = self.code_root(dot_id).await?;
+        tokio::task::spawn_blocking(move || work(&root))
+            .await
+            .map_err(|e| Error::Other(format!("the work in the folder failed: {e}")))?
+    }
+
+    /// The lines of the files of the sol that hold `query` (`code_work::search`).
+    pub async fn code_search(
+        &self,
+        dot_id: &str,
+        query: &str,
+        case_sensitive: bool,
+    ) -> Result<SearchResults> {
+        let query = query.to_string();
+        self.code_work(dot_id, move |root| {
+            crate::code_work::search(root, &query, case_sensitive)
+        })
+        .await
+    }
+
+    /// What git says changed in the folder of the sol (`code_work::status`).
+    pub async fn code_status(&self, dot_id: &str) -> Result<CodeStatus> {
+        let root = self.code_root(dot_id).await?;
+        crate::code_work::status(&root).await
+    }
+
+    /// Makes an empty file, or a folder, in the folder of the sol (`code_work::create`).
+    pub async fn code_create(&self, dot_id: &str, path: &str, dir: bool) -> Result<()> {
+        let path = path.to_string();
+        self.code_work(dot_id, move |root| {
+            crate::code_work::create(root, &path, dir)
+        })
+        .await
+    }
+
+    /// Renames or moves a file or folder of the sol (`code_work::rename`).
+    pub async fn code_rename(&self, dot_id: &str, from: &str, to: &str) -> Result<()> {
+        let (from, to) = (from.to_string(), to.to_string());
+        self.code_work(dot_id, move |root| {
+            crate::code_work::rename(root, &from, &to)
+        })
+        .await
+    }
+
+    /// What deleting a file or folder of the sol would remove, and the folder it is in, for
+    /// the question the app asks first.
+    pub async fn code_doomed(&self, dot_id: &str, path: &str) -> Result<(PathBuf, Doomed)> {
+        let root = self.code_root(dot_id).await?;
+        let path = path.to_string();
+        let doomed = self
+            .code_work(dot_id, move |root| crate::code_work::doomed(root, &path))
+            .await?;
+        Ok((root, doomed))
+    }
+
+    /// Deletes a file or folder of the sol for good (`code_work::delete`).
+    pub async fn code_delete(&self, dot_id: &str, path: &str) -> Result<()> {
+        let path = path.to_string();
+        self.code_work(dot_id, move |root| crate::code_work::delete(root, &path))
+            .await
     }
 
     /// One file of the sol's folder as text (`code_files::read`).

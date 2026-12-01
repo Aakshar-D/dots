@@ -405,6 +405,22 @@ export const commands = {
     call(nothing, "terminal_resize", { id, cols, rows }),
   terminalClose: (id: string) => call(nothing, "terminal_close", { id }),
 
+  /// The lines of the files of a sol that hold `query`.
+  codeSearch: (dotId: string, query: string, caseSensitive: boolean) =>
+    call(T.SearchResults, "code_search", { dotId, query, caseSensitive }),
+  /// What git says changed in the folder of a sol.
+  codeStatus: (dotId: string) => call(T.CodeStatus, "code_status", { dotId }),
+  /// Makes an empty file, or with `dir` a folder. Rejects with kind `conflict` when the name
+  /// is taken.
+  codeCreate: (dotId: string, path: string, dir: boolean) =>
+    call(nothing, "code_create", { dotId, path, dir }),
+  /// Renames or moves a file or folder; kind `conflict` when something is at `to`.
+  codeRename: (dotId: string, from: string, to: string) =>
+    call(nothing, "code_rename", { dotId, from, to }),
+  /// Deletes a file or folder for good, after a native question; a no rejects with kind
+  /// `cancelled`.
+  codeDelete: (dotId: string, path: string) => call(nothing, "code_delete", { dotId, path }),
+
   worktreeDiff: (runId: string) => call(T.WorktreeDiff, "worktree_diff", { runId }),
   discardWorktree: (runId: string) => call(T.Run, "discard_worktree", { runId }),
   markReviewed: (runId: string) => call(T.Run, "mark_reviewed", { runId }),
