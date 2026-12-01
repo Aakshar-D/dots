@@ -2932,6 +2932,22 @@ export const CodeFile = z.discriminatedUnion("state", [
   z.strictObject({ state: z.literal("too_large"), size: z.number().int() }),
 ]);
 export const CodeSaved = z.strictObject({ stamp: z.string() });
+// A language server the Code screen can use, with whether its program is on this PC.
+// `languages` are the names in screens/code/languages.ts.
+export const ServerInfo = z.strictObject({
+  id: z.string(),
+  name: z.string(),
+  languages: z.array(z.string()),
+  found: z.boolean(),
+});
+// What a language server tells the screen (the `lsp` event): one message, as the JSON it
+// sent, or its end.
+export const LspEvent = z.discriminatedUnion("kind", [
+  z.strictObject({ kind: z.literal("message"), id: z.string(), message: z.string() }),
+  z.strictObject({ kind: z.literal("exit"), id: z.string() }),
+]);
+export type ServerInfo = z.infer<typeof ServerInfo>;
+export type LspEvent = z.infer<typeof LspEvent>;
 // A search of the files of a sol (the Code screen): the lines that hold the text, one match a
 // line, in the order of their paths. `line` and `column` count from 1.
 export const SearchMatch = z.strictObject({

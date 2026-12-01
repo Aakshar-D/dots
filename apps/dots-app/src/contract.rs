@@ -17,6 +17,7 @@ use dots_core::checkpoint::{
 use dots_core::claude_agents::{AgentImport, AgentSourceKind, ImportFailure, ScannedAgent};
 use dots_core::claude_usage::{ClaudeBlock, ClaudeProject, ClaudeScan, ClaudeTotals, ClaudeUsage};
 use dots_core::code_files::{CodeEntry, CodeFile, CodeListing, CodeSaved, CodeSide, FileSides};
+use dots_core::code_lsp::{LspEvent, ServerInfo};
 use dots_core::code_work::{CodeStatus, GitMark, MarkedFile, SearchMatch, SearchResults};
 use dots_core::context::Document;
 use dots_core::engine::EngineEvent;
@@ -1806,6 +1807,29 @@ pub fn samples() -> Value {
             git: false,
             files: vec![],
             truncated: false,
+        },
+    ]);
+    samples["ServerInfo"] = to(vec![
+        ServerInfo {
+            id: "rust".into(),
+            name: "rust-analyzer".into(),
+            languages: vec!["rust".into()],
+            found: true,
+        },
+        ServerInfo {
+            id: "typescript".into(),
+            name: "TypeScript language server".into(),
+            languages: vec!["javascript".into(), "typescript".into(), "tsx".into()],
+            found: false,
+        },
+    ]);
+    samples["LspEvent"] = to(vec![
+        LspEvent::Message {
+            id: "01J0LSP".into(),
+            message: "{}".into(),
+        },
+        LspEvent::Exit {
+            id: "01J0LSP".into(),
         },
     ]);
     samples["RunChanges"] = to(run_changes());

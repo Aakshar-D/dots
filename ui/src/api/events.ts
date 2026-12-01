@@ -4,7 +4,14 @@ import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { z } from "zod";
 
 import * as T from "./types";
-import type { RuntimeEvent, Status, TerminalEvent, UpdateNote, VoiceEvent } from "./types";
+import type {
+  LspEvent,
+  RuntimeEvent,
+  Status,
+  TerminalEvent,
+  UpdateNote,
+  VoiceEvent,
+} from "./types";
 
 // Runtime events are tagged by `type`, voice events by `kind`.
 const Typed = z.union([
@@ -42,6 +49,14 @@ export function onRuntimeEvent(
 export function onTerminalEvent(handler: (event: TerminalEvent) => void): Promise<UnlistenFn> {
   return listen("terminal", (e) => {
     const event = parse("terminal", T.TerminalEvent, e.payload);
+    if (event) handler(event);
+  });
+}
+
+/// The messages of the language servers of the Code screen, and their ends.
+export function onLspEvent(handler: (event: LspEvent) => void): Promise<UnlistenFn> {
+  return listen("lsp", (e) => {
+    const event = parse("lsp", T.LspEvent, e.payload);
     if (event) handler(event);
   });
 }

@@ -421,6 +421,16 @@ export const commands = {
   /// `cancelled`.
   codeDelete: (dotId: string, path: string) => call(nothing, "code_delete", { dotId, path }),
 
+  /// The language servers the Code screen can use, each with whether it is installed.
+  lspServers: () => call(T.ServerInfo.array(), "lsp_servers"),
+  /// Starts a language server in the folder of a sol and answers its session id; its
+  /// messages come as `lsp` events. The first start in a folder is asked about in a native
+  /// dialog: a no rejects with kind `cancelled`.
+  lspStart: (dotId: string, server: string) =>
+    call(z.string(), "lsp_start", { dotId, server }),
+  lspSend: (id: string, message: string) => call(nothing, "lsp_send", { id, message }),
+  lspStop: (id: string) => call(nothing, "lsp_stop", { id }),
+
   worktreeDiff: (runId: string) => call(T.WorktreeDiff, "worktree_diff", { runId }),
   discardWorktree: (runId: string) => call(T.Run, "discard_worktree", { runId }),
   markReviewed: (runId: string) => call(T.Run, "mark_reviewed", { runId }),

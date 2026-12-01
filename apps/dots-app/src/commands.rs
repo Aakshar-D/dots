@@ -16,7 +16,10 @@
 //! The Code screen reads and saves files by a sol id and a path inside that sol's folder,
 //! checked in the core (`code_files::resolve`). Its terminal (`terminal_open`) runs what is
 //! typed into it, so the first terminal in a folder is confirmed in a native dialog too
-//! (`terminal.rs`); the shell and the folder are never the webview's to choose.
+//! (`terminal.rs`); the shell and the folder are never the webview's to choose. A language
+//! server (`lsp_start`) is one of a fixed list in the core (`code_lsp::SERVERS`), found on this
+//! PC, and its first start in a folder is confirmed the same way. A delete on the Code screen
+//! (`code_delete`) is for good, and is confirmed too.
 
 use dots_core::accounts::api_keys::{ApiKeyView, CreatedApiKey};
 use dots_core::accounts::edit::RosterEdit;
@@ -32,6 +35,7 @@ use dots_core::browser::BrowserStatus;
 use dots_core::checkpoint::{ChangesPreview, RunChanges, UndoOutcome};
 use dots_core::claude_agents::{AgentImport, ScannedAgent};
 use dots_core::code_files::{CodeFile, CodeListing, CodeSaved, FileSides};
+use dots_core::code_lsp::{self, LspServers, ServerInfo};
 use dots_core::code_work::{CodeStatus, Doomed, SearchResults};
 use dots_core::connectors::{self, ConnectorEntry, RuntimeCheck};
 use dots_core::inbox::InboxKey;
@@ -1520,6 +1524,81 @@ pub async fn code_delete(
         return Err(CmdError::cancelled("nothing was deleted"));
     }
     Ok(rt.code_delete(&dot_id, &path).await?)
+}
+
+/// The language servers the Code screen can use, each with whether its program is on this PC.
+#[tauri::command]
+pub async fn lsp_servers() -> Res<Vec<ServerInfo>> {
+    tokio::task::spawn_blocking(code_lsp::servers)
+        .await
+        .map_err(|e| CmdError::internal(format!("looking for language servers failed: {e}")))
+}
+
+/// The event every language server's messages and end are sent as; the payload is an
+/// `LspEvent`.
+pub const LSP_EVENT: &str = "lsp";
+/// The title of the question before a language server's first start in a folder.
+pub const LSP_TITLE: &str = "Start a language server?";
+
+/// The question before a language server's first start in a folder.
+pub fn lsp_question(name: &str, program: &std::path::Path, dir: &std::path::Path) -> String {
+    format!(
+        "Sage will run {name} in this folder:\n\n{}\n\nThe program:\n\n{}\n\n\
+         It reads the project to give completions and show problems, and may build or run \
+         parts of it. Allow this only for a project you trust.",
+        dir.display(),
+        program.display()
+    )
+}
+
+/// Starts the language server `server` (one of `lsp_servers`) in a sol's folder and answers
+/// its session id; its messages, and its end, come as `lsp` events. The program is the one
+/// found on this PC for that server, and the folder is the sol's: neither is the webview's to
+/// choose. A language server may build or run parts of the project, so the first start of a
+/// server in a folder since the app started is asked about in a native dialog, and a refusal
+/// answers `cancelled` with nothing started.
+#[tauri::command]
+pub async fn lsp_start(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    servers: State<'_, LspServers>,
+    dot_id: String,
+    server: String,
+) -> Res<String> {
+    let dot = state.rt()?.get_dot(&dot_id).await?;
+    let dir = std::path::PathBuf::from(dot.spec.workdir.trim());
+    if dir.as_os_str().is_empty() || !dir.is_dir() {
+        return Err(dots_core::Error::NotFound(format!(
+            "folder {} no longer exists",
+            dir.display()
+        ))
+        .into());
+    }
+    let (program, kind) = LspServers::program(&server)?;
+    if !servers.is_allowed(&dir, kind.id) {
+        let question = lsp_question(kind.name, &program, &dir);
+        if !confirm::ask(&app, LSP_TITLE, question).await {
+            return Err(CmdError::cancelled("no language server was started"));
+        }
+        servers.allow(&dir, kind.id);
+    }
+    let events = app.clone();
+    Ok(servers.start_with(&program, kind.args, &dir, move |event| {
+        let _ = events.emit(LSP_EVENT, &event);
+    })?)
+}
+
+/// Sends one message of the Language Server Protocol (the JSON alone) to a language server.
+#[tauri::command]
+pub fn lsp_send(servers: State<'_, LspServers>, id: String, message: String) -> Res<()> {
+    Ok(servers.send(&id, &message)?)
+}
+
+/// Ends a language server. One that has ended already is not an error.
+#[tauri::command]
+pub fn lsp_stop(servers: State<'_, LspServers>, id: String) -> Res<()> {
+    servers.stop(&id);
+    Ok(())
 }
 
 /// Opens a terminal in a sol's folder and answers its id; what the shell prints, and its end,
