@@ -2932,6 +2932,13 @@ export const CodeFile = z.discriminatedUnion("state", [
   z.strictObject({ state: z.literal("too_large"), size: z.number().int() }),
 ]);
 export const CodeSaved = z.strictObject({ stamp: z.string() });
+// What a terminal of the Code screen tells it (the `terminal` event): text its shell printed,
+// or the end of the shell with its exit code when it has one.
+export const TerminalEvent = z.discriminatedUnion("kind", [
+  z.strictObject({ kind: z.literal("output"), id: z.string(), data: z.string() }),
+  z.strictObject({ kind: z.literal("exit"), id: z.string(), code: nullable(z.number().int()) }),
+]);
+export type TerminalEvent = z.infer<typeof TerminalEvent>;
 // One side of a file a run changed: its text, or why it is not shown. `absent`: no file on
 // this side (the run added the file, or deleted it).
 export const CodeSide = z.discriminatedUnion("state", [

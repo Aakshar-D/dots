@@ -12,6 +12,11 @@
 //! start. Like `claude_path`, a new command line or env (and a plugin's servers and hooks) is confirmed in
 //! a native dialog from Rust before it is run or stored (`confirm.rs`). The UI is first-party
 //! code under a `default-src 'self'` policy.
+//!
+//! The Code screen reads and saves files by a sol id and a path inside that sol's folder,
+//! checked in the core (`code_files::resolve`). Its terminal (`terminal_open`) runs what is
+//! typed into it, so the first terminal in a folder is confirmed in a native dialog too
+//! (`terminal.rs`); the shell and the folder are never the webview's to choose.
 
 use dots_core::accounts::api_keys::{ApiKeyView, CreatedApiKey};
 use dots_core::accounts::edit::RosterEdit;
@@ -62,13 +67,14 @@ use dots_core::vault::{EntryKind, EnvEntry, GrantStatus};
 use dots_core::workflow::WorkflowProblem;
 use dots_core::workflows::{CheckTip, CheckView, SeenChat, StartRequest};
 use dots_core::Runtime;
-use tauri::{AppHandle, Manager, State};
+use tauri::{AppHandle, Emitter, Manager, State};
 use tauri_plugin_opener::OpenerExt;
 
 use crate::confirm;
 use crate::error::CmdError;
 use crate::phone::PhoneHandle;
 use crate::state::{AppState, StartupError};
+use crate::terminal::{self, Terminals};
 use crate::tray::Tray;
 use crate::update::{Next, UpdateNote};
 use crate::update_service;
@@ -1435,6 +1441,64 @@ pub async fn run_file_sides(
     path: String,
 ) -> Res<FileSides> {
     Ok(state.rt()?.run_file_sides(&run_id, &path).await?)
+}
+
+/// Opens a terminal in a sol's folder and answers its id; what the shell prints, and its end,
+/// come as `terminal` events. The folder is the sol's, from its record. A terminal runs what is
+/// typed into it, so the first one in a folder since the app started is asked about in a native
+/// dialog, and a refusal answers `cancelled` with nothing started.
+#[tauri::command]
+pub async fn terminal_open(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    terminals: State<'_, Terminals>,
+    dot_id: String,
+    cols: u16,
+    rows: u16,
+) -> Res<String> {
+    let dot = state.rt()?.get_dot(&dot_id).await?;
+    let dir = std::path::PathBuf::from(dot.spec.workdir.trim());
+    if dir.as_os_str().is_empty() || !dir.is_dir() {
+        return Err(dots_core::Error::NotFound(format!(
+            "folder {} no longer exists",
+            dir.display()
+        ))
+        .into());
+    }
+    if !terminals.is_allowed(&dir) {
+        if !confirm::ask(&app, terminal::TITLE, terminal::question(&dir)).await {
+            return Err(CmdError::cancelled("no terminal was opened"));
+        }
+        terminals.allow(&dir);
+    }
+    let events = app.clone();
+    terminals.open(&dir, cols, rows, move |event| {
+        let _ = events.emit(terminal::TERMINAL_EVENT, &event);
+    })
+}
+
+/// Writes what the person typed or pasted to a terminal.
+#[tauri::command]
+pub fn terminal_write(terminals: State<'_, Terminals>, id: String, data: String) -> Res<()> {
+    terminals.write(&id, &data)
+}
+
+/// Tells a terminal the size the screen shows it at.
+#[tauri::command]
+pub fn terminal_resize(
+    terminals: State<'_, Terminals>,
+    id: String,
+    cols: u16,
+    rows: u16,
+) -> Res<()> {
+    terminals.resize(&id, cols, rows)
+}
+
+/// Ends a terminal's shell. One that is closed already is not an error.
+#[tauri::command]
+pub fn terminal_close(terminals: State<'_, Terminals>, id: String) -> Res<()> {
+    terminals.close(&id);
+    Ok(())
 }
 
 /// Every connector with its state (connectors spec §6). No value, token or grant is in it.

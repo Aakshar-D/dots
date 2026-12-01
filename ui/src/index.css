@@ -432,3 +432,8 @@ html.dark {
 .cm-mergeView .cm-mergeViewEditor:first-child {
   border-right: 1px solid var(--border);
 }
+/* The terminal of the Code screen (screens/code/TerminalPanel.tsx): xterm paints the layer
+   behind its rows black, which showed as a hairline above the first row. */
+[data-slot="terminal"] .xterm .xterm-viewport {
+  background-color: transparent !important;
+}

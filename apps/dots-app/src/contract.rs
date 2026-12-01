@@ -56,6 +56,7 @@ use serde_json::{json, Value};
 
 use crate::error::{CmdError, CmdErrorKind};
 use crate::state::StartupError;
+use crate::terminal::TerminalEvent;
 use crate::update::UpdateNote;
 
 mod teams;
@@ -1757,6 +1758,20 @@ pub fn samples() -> Value {
         FileSides {
             before: CodeSide::TooLarge,
             after: CodeSide::Absent,
+        },
+    ]);
+    samples["TerminalEvent"] = to(vec![
+        TerminalEvent::Output {
+            id: "01J0TERM".into(),
+            data: "PS C:/work/app> ".into(),
+        },
+        TerminalEvent::Exit {
+            id: "01J0TERM".into(),
+            code: Some(0),
+        },
+        TerminalEvent::Exit {
+            id: "01J0TERM".into(),
+            code: None,
         },
     ]);
     samples["RunChanges"] = to(run_changes());
