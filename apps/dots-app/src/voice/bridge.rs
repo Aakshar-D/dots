@@ -4,7 +4,8 @@
 //! One turn of the session (a `Heard`, spoken or clicked) is one call to the mind. The newest
 //! `Heard` is the live turn: an older turn's remaining events are dropped here, and no session
 //! call ever carries an older turn's id. A click on an option reaches the mind as `pick`,
-//! spoken words as `hear`, never the other way round.
+//! spoken words as `hear`, never the other way round. A typed message (`typed`) is a turn of
+//! words too: it reaches the mind as `hear`, with the documents attached to it.
 //!
 //! Nothing heard or said is logged.
 
@@ -13,6 +14,7 @@ use std::future::Future;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use async_trait::async_trait;
+use dots_core::open_dot::documents::Attached;
 use dots_core::open_dot::picture::View;
 use dots_core::open_dot::quick::{quick, Quick};
 use dots_core::open_dot::{MindEvent, Offer, Then};
@@ -98,6 +100,9 @@ pub trait MindPort: Send + Sync {
     fn pending(&self) -> bool;
     /// The stage took a newer input than the turns in flight: none of them installs a step.
     fn input_arrived(&self);
+    /// The person attached `documents` to the message that comes next. Does nothing by
+    /// default.
+    fn attach(&self, _documents: Vec<Attached>) {}
     /// A sentence is likely to follow within a moment: the mind gets ready to think.
     /// Nothing by default.
     fn warm(&self) {}
@@ -492,6 +497,25 @@ impl Bridge {
                 self.send(VoiceEvent::Cleared);
             }
         }
+    }
+
+    /// A typed message: it becomes a turn exactly as if it had been said, and reaches the
+    /// mind as words, never as a pick. Typing opens the stage as `open` does, so it is taken
+    /// even after an Esc. `documents` are attached to it: the mind knows them before the
+    /// turn begins. Whether the session took it: `false` once it is off, and then nothing
+    /// was attached either.
+    pub fn typed(&self, text: &str, documents: Vec<Attached>) -> bool {
+        // Held across `answered`, as a click's is: the turn's `Heard` finds the stage open
+        // and the documents attached.
+        let mut s = self.lock();
+        if self.session.answered(text).is_none() {
+            return false;
+        }
+        s.closed = false;
+        // From now on no turn in flight installs a step these words could answer.
+        self.mind.input_arrived();
+        self.mind.attach(documents);
+        true
     }
 
     /// A finished sentence (or a click) is the live turn from now on.
@@ -957,6 +981,8 @@ mod tests {
         Reset,
         Offer(String),
         AwaitOffer,
+        /// How many documents were attached.
+        Attach(usize),
     }
 
     #[derive(Default)]
@@ -1016,6 +1042,9 @@ mod tests {
         }
         fn cancel(&self) {
             self.push(MindCall::Cancel);
+        }
+        fn attach(&self, documents: Vec<Attached>) {
+            self.push(MindCall::Attach(documents.len()));
         }
         fn reset(&self) -> bool {
             self.push(MindCall::Reset);
@@ -1394,6 +1423,59 @@ mod tests {
             ]
         );
         assert_eq!(r.ui(), vec![heard_ev("hi sol")]);
+    }
+
+    #[tokio::test]
+    async fn a_typed_message_is_a_turn_of_words_with_its_documents() {
+        let mut r = rig();
+        // Esc before it: typing opens the stage again, as the hotkey does.
+        r.bridge.close();
+        r.ui();
+        let before = r.mind.calls().len();
+        r.mind.script(vec![say("Got it."), end(Then::FollowUp)]);
+        let typed = "send https://example.com/a?b=1 to research";
+        let doc = Attached {
+            name: "plan.md".into(),
+            path: "/docs/plan.md".into(),
+            text: Some("Ship on Friday.".into()),
+            cut: false,
+        };
+        assert!(r.bridge.typed(typed, vec![doc]));
+        assert_eq!(
+            r.session.calls().last(),
+            Some(&Call::Answered(typed.into()))
+        );
+        // The session sends the typed turn's `Heard` with the id `answered` gave.
+        r.heard(typed, 101);
+        settle().await;
+        assert_eq!(
+            &r.mind.calls()[before..],
+            &[MindCall::Attach(1), MindCall::Hear(typed.into())]
+        );
+        assert_eq!(
+            r.session.calls().last(),
+            Some(&Call::End(101, After::FollowUp))
+        );
+        assert_eq!(r.ui(), vec![heard_ev(typed)]);
+    }
+
+    #[tokio::test]
+    async fn a_typed_message_answers_a_question_in_words_never_as_a_click() {
+        let mut r = rig();
+        asked(&mut r).await;
+        r.mind.script(vec![say("Done."), end(Then::FollowUp)]);
+        assert!(r.bridge.typed("Yes", Vec::new()));
+        r.heard("Yes", 101);
+        settle().await;
+        assert_eq!(r.mind.calls().last(), Some(&MindCall::Hear("Yes".into())));
+    }
+
+    #[tokio::test]
+    async fn a_typed_message_to_a_session_that_is_off_attaches_nothing() {
+        let r = rig();
+        r.session.off.store(true, Ordering::SeqCst);
+        assert!(!r.bridge.typed("hello", Vec::new()));
+        assert_eq!(r.mind.calls(), vec![]);
     }
 
     #[tokio::test]

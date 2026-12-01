@@ -4073,3 +4073,78 @@ async fn only_an_approval_that_can_be_said_in_full_is_offered() {
     assert_eq!(t.status(&second).await, ApprovalStatus::Pending);
     t.rt.shutdown();
 }
+
+fn attached_doc(name: &str, text: &str) -> documents::Attached {
+    documents::Attached {
+        name: name.into(),
+        path: format!("/docs/{name}"),
+        text: Some(text.into()),
+        cut: false,
+    }
+}
+
+#[tokio::test]
+async fn attached_documents_are_told_for_the_whole_conversation() {
+    let t = T::start().await;
+    t.hear("hello there").await;
+    assert!(!t
+        .fake
+        .last_prompt()
+        .contains("Documents the person attached"));
+    t.mind
+        .attach(vec![attached_doc("plan.md", "Ship on Friday.")]);
+    assert_eq!(t.mind.attached(), 1);
+    let got = t.hear("when do we ship").await;
+    // Shown once, as the request that first reads them goes out.
+    assert!(
+        steps(&got).contains(&"Reading what you attached".to_string()),
+        "{got:?}"
+    );
+    let p = t.fake.last_prompt();
+    assert!(
+        p.contains("Document 1: plan.md (file path: /docs/plan.md)"),
+        "{p}"
+    );
+    assert!(p.contains("  | Ship on Friday."), "{p}");
+    // After the picture and the earlier turns, before the person's words.
+    let at = |s: &str| p.find(s).unwrap();
+    assert!(at("Person: hello there") < at("Document 1"), "{p}");
+    assert!(
+        at("End of documents.") < at("The person says now: when do we ship"),
+        "{p}"
+    );
+    // The next turn still knows them, and does not read them again.
+    let got = t.hear("and who owns it").await;
+    assert!(
+        !steps(&got).contains(&"Reading what you attached".to_string()),
+        "{got:?}"
+    );
+    assert!(t.fake.last_prompt().contains("  | Ship on Friday."));
+    // The stage closed: the conversation and its documents are forgotten.
+    t.mind.reset();
+    assert_eq!(t.mind.attached(), 0);
+    t.hear("what was in it").await;
+    assert!(!t.fake.last_prompt().contains("Ship on Friday"));
+    t.rt.shutdown();
+}
+
+#[tokio::test]
+async fn idle_forgets_old_documents_but_not_the_ones_just_attached() {
+    let mut t = T::start().await;
+    t.mind.idle_forget = Duration::from_secs(5);
+    t.mind.attach(vec![attached_doc("old.md", "Old plan.")]);
+    t.hear("read this").await;
+    // Long after: the conversation is over, and so are its documents.
+    heard_ago(&t, Duration::from_secs(6));
+    t.hear("what did it say").await;
+    assert!(!t.fake.last_prompt().contains("Old plan"));
+    assert_eq!(t.mind.attached(), 0);
+    // A document attached to the message that begins the next conversation stays.
+    heard_ago(&t, Duration::from_secs(6));
+    t.mind.attach(vec![attached_doc("new.md", "New plan.")]);
+    t.hear("and this one").await;
+    let p = t.fake.last_prompt();
+    assert!(p.contains("  | New plan."), "{p}");
+    assert!(!p.contains("Earlier in this conversation"), "{p}");
+    t.rt.shutdown();
+}

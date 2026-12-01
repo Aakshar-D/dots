@@ -225,6 +225,15 @@ export default function Demo() {
       said("voice_stop");
       set({ state: "listening", micOpen: true, trouble: null });
     },
+    voiceSay: async (text, documents) => {
+      said(`voice_say(${JSON.stringify(text)}, ${documents.length} documents)`);
+      set({ state: "thinking", micOpen: false, hearing: text, heard: true, said: [] });
+      later(1200, () => {
+        set({ state: "speaking", step: null, said: [] });
+        say(documents.length > 0 ? "I read what you attached." : "Got it.");
+      });
+      later(2400, () => set({ state: "idle" }));
+    },
     voicePick: async (index, seq) => {
       said(`voice_pick(${index}, seq ${seq})`);
       later(500, () => {
