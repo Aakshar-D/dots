@@ -2387,11 +2387,15 @@ export const InstalledPlugin = z.strictObject({
   exists: z.boolean(),
 });
 // A Claude Code agent file found on this PC and the dot it would become (import agents spec).
-export const AgentSourceKind = z.enum(["user", "project", "plugin"]);
+// `picked`: a file of a folder or a file the person added; `project` is then that place.
+export const AgentSourceKind = z.enum(["user", "project", "plugin", "picked"]);
+// `sol`: a sol saved as a file by Sage, not an agent file.
+export const AgentFormat = z.enum(["agent", "sol"]);
 export const ScannedAgent = z.strictObject({
   source: AgentSourceKind,
   plugin: nullable(z.string()),
   project: nullable(z.string()),
+  format: AgentFormat,
   path: z.string(),
   name: z.string(),
   description: nullable(z.string()),

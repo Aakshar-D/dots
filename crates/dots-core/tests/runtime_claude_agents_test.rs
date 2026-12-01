@@ -8,7 +8,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use common::spec;
-use dots_core::claude_agents::{AgentSourceKind, ScannedAgent};
+use dots_core::claude_agents::{AgentFormat, AgentSourceKind, ScannedAgent};
 use dots_core::model::{DotSpec, WorkspaceMode};
 use dots_core::policy::{Action, Policy, Preset};
 use dots_core::{Config, Error, Runtime};
@@ -72,8 +72,20 @@ impl Rt {
     }
 
     async fn scan(&self) -> Vec<ScannedAgent> {
-        self.rt.scan_claude_agents().await.unwrap()
+        self.rt.scan_claude_agents(Vec::new()).await.unwrap()
     }
+
+    /// A scan that also reads the places the person picked.
+    async fn scan_with(&self, picked: &[&Path]) -> Vec<ScannedAgent> {
+        self.rt.scan_claude_agents(places(picked)).await.unwrap()
+    }
+}
+
+fn places(picked: &[&Path]) -> Vec<String> {
+    picked
+        .iter()
+        .map(|p| p.to_string_lossy().into_owned())
+        .collect()
 }
 
 fn find<'a>(found: &'a [ScannedAgent], path: &Path) -> &'a ScannedAgent {
@@ -161,7 +173,11 @@ async fn an_import_makes_dots_from_the_files() {
         reviewer.to_string_lossy().into_owned(),
         tester.to_string_lossy().into_owned(),
     ];
-    let done = rt.rt.import_claude_agents(paths, None, None).await.unwrap();
+    let done = rt
+        .rt
+        .import_claude_agents(paths, Vec::new(), None, None)
+        .await
+        .unwrap();
     assert!(done.failed.is_empty(), "{:?}", done.failed);
     assert_eq!(done.created.len(), 2);
 
@@ -215,7 +231,11 @@ async fn an_agent_that_names_no_model_gets_the_default_model() {
         plain.to_string_lossy().into_owned(),
         named.to_string_lossy().into_owned(),
     ];
-    let done = rt.rt.import_claude_agents(paths, None, None).await.unwrap();
+    let done = rt
+        .rt
+        .import_claude_agents(paths, Vec::new(), None, None)
+        .await
+        .unwrap();
     let models: Vec<&str> = done.created.iter().map(|d| d.spec.model.as_str()).collect();
     assert_eq!(models, ["opus", "haiku"]);
 }
@@ -230,7 +250,11 @@ async fn a_taken_name_gets_a_number() {
         a.to_string_lossy().into_owned(),
         b.to_string_lossy().into_owned(),
     ];
-    let done = rt.rt.import_claude_agents(paths, None, None).await.unwrap();
+    let done = rt
+        .rt
+        .import_claude_agents(paths, Vec::new(), None, None)
+        .await
+        .unwrap();
     let names: Vec<&str> = done.created.iter().map(|d| d.spec.name.as_str()).collect();
     assert_eq!(names, ["helper-2", "Helper-3"]);
 }
@@ -249,7 +273,11 @@ async fn only_paths_of_a_fresh_scan_are_imported() {
         broken.to_string_lossy().into_owned(),
         changed.to_string_lossy().into_owned(),
     ];
-    let done = rt.rt.import_claude_agents(paths, None, None).await.unwrap();
+    let done = rt
+        .rt
+        .import_claude_agents(paths, Vec::new(), None, None)
+        .await
+        .unwrap();
     assert_eq!(done.created.len(), 1);
     assert_eq!(done.created[0].spec.instructions, "New.");
     assert_eq!(done.failed.len(), 2);
@@ -269,6 +297,7 @@ async fn an_import_into_an_unknown_workspace_is_refused() {
         .rt
         .import_claude_agents(
             vec![a.to_string_lossy().into_owned()],
+            Vec::new(),
             None,
             Some("nope".into()),
         )
@@ -285,7 +314,7 @@ async fn without_a_home_folder_nothing_is_found() {
     cfg.port = 0;
     cfg.max_concurrent_runs = 0;
     let rt = Runtime::start(cfg).await.unwrap();
-    assert!(rt.scan_claude_agents().await.unwrap().is_empty());
+    assert!(rt.scan_claude_agents(Vec::new()).await.unwrap().is_empty());
 }
 
 #[tokio::test]
@@ -295,7 +324,7 @@ async fn a_path_given_twice_is_imported_once() {
     let path = a.to_string_lossy().into_owned();
     let done = rt
         .rt
-        .import_claude_agents(vec![path.clone(), path], None, None)
+        .import_claude_agents(vec![path.clone(), path], Vec::new(), None, None)
         .await
         .unwrap();
     assert_eq!(done.created.len(), 1);
@@ -308,9 +337,11 @@ async fn imports_at_the_same_time_never_pick_the_same_name() {
     let a = rt.user_agent("a.md", &agent("helper", "", "One."));
     let paths = vec![a.to_string_lossy().into_owned()];
     let (one, two, three) = tokio::join!(
-        rt.rt.import_claude_agents(paths.clone(), None, None),
-        rt.rt.import_claude_agents(paths.clone(), None, None),
-        rt.rt.import_claude_agents(paths, None, None),
+        rt.rt
+            .import_claude_agents(paths.clone(), Vec::new(), None, None),
+        rt.rt
+            .import_claude_agents(paths.clone(), Vec::new(), None, None),
+        rt.rt.import_claude_agents(paths, Vec::new(), None, None),
     );
     let mut names: Vec<String> = [one, two, three]
         .into_iter()
@@ -337,4 +368,191 @@ async fn only_projects_of_the_workspace_in_view_are_scanned() {
     assert!(rt.scan().await.is_empty());
     rt.rt.set_current_scope("personal", &ops.id).await.unwrap();
     assert_eq!(rt.scan().await.len(), 1);
+}
+
+#[tokio::test]
+async fn a_picked_project_gives_the_agents_of_other_apps() {
+    let rt = start().await;
+    let other = rt.dir.path().join("other-project");
+    let planner = under(&other, ".cursor/agents/planner.md");
+    write(
+        &planner,
+        &agent("planner", "tools: read, edit\nmodel: gpt-5\n", "Plan."),
+    );
+    let docs = under(&other, ".github/agents/docs.agent.md");
+    write(&docs, "---\ndescription: Writes docs\n---\nWrite docs.\n");
+    let claude = under(&other, ".opencode/agent/builder.md");
+    write(
+        &claude,
+        &agent("builder", "model: anthropic/claude-sonnet-4-5\n", "Build."),
+    );
+    // A markdown file that is no agent file is left out of a folder.
+    write(&under(&other, ".claude/agents/README.md"), "# Agents\n");
+    write(&under(&other, "README.md"), "# The project\n");
+
+    // A project no sol works in is not scanned until it is picked.
+    assert!(rt.scan().await.is_empty());
+    let found = rt.scan_with(&[&other]).await;
+    assert_eq!(found.len(), 3, "{found:#?}");
+    let p = find(&found, &planner);
+    assert_eq!(p.source, AgentSourceKind::Picked);
+    assert_eq!(p.format, AgentFormat::Agent);
+    assert_eq!(p.project.as_deref(), Some(other.to_string_lossy().as_ref()));
+    assert_eq!(p.model.as_deref(), Some("gpt-5"));
+    assert!(
+        p.warnings.iter().any(|w| w.contains("not a Claude model")),
+        "{:?}",
+        p.warnings
+    );
+    assert!(p.warnings.iter().any(|w| w.contains("read is left out")));
+    assert_eq!(find(&found, &docs).name, "docs");
+    assert!(find(&found, &claude).warnings.is_empty());
+
+    let paths = places(&[&planner, &claude]);
+    // Without the place it was picked from, a file is not one an import may read.
+    let alone = rt
+        .rt
+        .import_claude_agents(paths.clone(), Vec::new(), None, None)
+        .await
+        .unwrap();
+    assert!(alone.created.is_empty());
+    assert_eq!(alone.failed.len(), 2);
+
+    let done = rt
+        .rt
+        .import_claude_agents(paths, places(&[&other]), None, None)
+        .await
+        .unwrap();
+    assert!(done.failed.is_empty(), "{:?}", done.failed);
+    let made = &done.created[0].spec;
+    assert_eq!(made.name, "planner");
+    assert_eq!(made.model, DotSpec::new("x", "y", "z").model);
+    assert_eq!(made.policy.preset, Preset::Custom);
+    // It works in a folder of its own, not in the project it came from.
+    assert_eq!(
+        PathBuf::from(&made.workdir).parent().unwrap(),
+        rt.dir.path().join("data").join("new-dots")
+    );
+    assert_eq!(done.created[1].spec.model, "claude-sonnet-4-5");
+}
+
+#[tokio::test]
+async fn a_picked_agents_folder_and_a_picked_file() {
+    let rt = start().await;
+    let folder = rt.dir.path().join("shared-agents");
+    let a = under(&folder, "a.md");
+    write(&a, &agent("a", "", "One."));
+    let nested = under(&folder, "team/b.md");
+    write(&nested, &agent("b", "", "Two."));
+    let readme = under(&folder, "README.md");
+    write(&readme, "# Shared agents\n");
+
+    let found = rt.scan_with(&[&folder]).await;
+    assert_eq!(found.len(), 2, "{found:#?}");
+    assert!(find(&found, &a).error.is_none());
+    assert!(find(&found, &nested).error.is_none());
+
+    // A file picked by itself says why it is no agent file.
+    let found = rt.scan_with(&[&readme]).await;
+    assert_eq!(found.len(), 1);
+    assert!(found[0].error.as_deref().unwrap().contains("frontmatter"));
+    let done = rt
+        .rt
+        .import_claude_agents(places(&[&readme]), places(&[&readme]), None, None)
+        .await
+        .unwrap();
+    assert!(done.created.is_empty());
+    assert!(done.failed[0].reason.contains("frontmatter"));
+
+    // A place that is not there is listed with its reason, and the scan goes on.
+    let gone = rt.dir.path().join("gone.md");
+    let found = rt.scan_with(&[&gone, &folder]).await;
+    assert_eq!(found.len(), 3);
+    assert!(find(&found, &gone).error.is_some());
+}
+
+#[tokio::test]
+async fn a_sol_saved_as_a_file_comes_back_switched_off() {
+    let rt = start().await;
+    let mut helper = spec("Helper");
+    helper.model = "opus".into();
+    helper.policy = Policy::preset(Preset::Trusted);
+    helper.max_turns = 12;
+    let dot = rt.rt.create_dot(helper, None, None).await.unwrap();
+    let file = rt.dir.path().join("out").join("Helper.sage-sol.json");
+    fs::create_dir_all(file.parent().unwrap()).unwrap();
+    rt.rt.export_dot(&dot.id, &file).await.unwrap();
+
+    // The file holds the sol without what belongs to this PC.
+    let mut saved: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&file).unwrap()).unwrap();
+    assert_eq!(saved["sage_sol"], 1);
+    assert_eq!(saved["sol"]["name"], "Helper");
+    assert_eq!(saved["sol"]["workdir"], "");
+    assert_eq!(saved["sol"]["enabled"], true);
+
+    // A file may say more than an import takes: none of it comes in.
+    saved["sol"]["uses"]["skills"] = json!(["gone"]);
+    saved["sol"]["use_user_settings"] = json!(true);
+    saved["sol"]["workdir"] = json!("C:/somewhere/else");
+    saved["sol"]["making"]["on"] = json!(true);
+    fs::write(&file, saved.to_string()).unwrap();
+
+    let folder = file.parent().unwrap();
+    let found = rt.scan_with(&[folder]).await;
+    assert_eq!(found.len(), 1, "{found:#?}");
+    let listed = &found[0];
+    assert_eq!(listed.format, AgentFormat::Sol);
+    assert_eq!(listed.name, "Helper");
+    assert_eq!(listed.model.as_deref(), Some("opus"));
+    assert!(listed.already_imported && listed.error.is_none());
+    let warned = |part: &str| listed.warnings.iter().any(|w| w.contains(part));
+    assert!(warned("skill gone is left out"), "{:?}", listed.warnings);
+    assert!(warned("permissions are trusted"));
+    assert!(warned("starts switched off"));
+
+    let done = rt
+        .rt
+        .import_claude_agents(places(&[&file]), places(&[folder]), None, None)
+        .await
+        .unwrap();
+    assert!(done.failed.is_empty(), "{:?}", done.failed);
+    let made = &done.created[0].spec;
+    assert_eq!(made.name, "Helper-2");
+    assert_eq!(made.instructions, dot.spec.instructions);
+    assert_eq!(made.model, "opus");
+    assert_eq!(made.max_turns, 12);
+    assert_eq!(made.policy, Policy::preset(Preset::Trusted));
+    assert!(!made.enabled);
+    assert!(made.uses.is_empty());
+    assert!(!made.use_user_settings);
+    assert!(!made.making.on);
+    assert_eq!(
+        PathBuf::from(&made.workdir).parent().unwrap(),
+        rt.dir.path().join("data").join("new-dots")
+    );
+}
+
+#[tokio::test]
+async fn a_file_that_is_no_sol_file_says_so() {
+    let rt = start().await;
+    let folder = rt.dir.path().join("files");
+    let empty = under(&folder, "empty.sage-sol.json");
+    write(&empty, "{}");
+    let newer = under(&folder, "newer.sage-sol.json");
+    write(&newer, &json!({"sage_sol": 2, "sol": {}}).to_string());
+    let broken = under(&folder, "broken.sage-sol.json");
+    write(
+        &broken,
+        &json!({"sage_sol": 1, "sol": {"name": "x"}}).to_string(),
+    );
+    // Any other JSON file of a folder is not looked at.
+    write(&under(&folder, "package.json"), "{}");
+
+    let found = rt.scan_with(&[&folder]).await;
+    assert_eq!(found.len(), 3, "{found:#?}");
+    let why = |path: &Path| find(&found, path).error.clone().unwrap();
+    assert!(why(&empty).contains("not a Sage sol file"));
+    assert!(why(&newer).contains("newer Sage"));
+    assert!(why(&broken).contains("not a Sage sol file"));
 }

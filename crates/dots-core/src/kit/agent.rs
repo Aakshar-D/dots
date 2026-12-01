@@ -14,6 +14,10 @@ pub const MAX_AGENT_BYTES: u64 = 256 * 1024;
 /// How deep `agent_files` looks under its folder.
 const MAX_DEPTH: usize = 6;
 
+/// Why a markdown file that is no agent file is not read: a folder the person picked leaves
+/// such a file out, where a file they picked says it.
+pub const NO_FRONTMATTER: &str = "it has no frontmatter Sage can read";
+
 /// Tools an import allows by their bare name. The model's bookkeeping tools
 /// (`PLUMBING_TOOLS`) need no rule: every policy allows them.
 const SAFE_TOOLS: &[&str] = &[
@@ -83,7 +87,7 @@ pub fn read_agent(path: &Path) -> Result<AgentFile, String> {
     let text = fs::read_to_string(path).map_err(|e| e.to_string())?;
     let fm = parse_frontmatter(&text);
     if !fm.parsed {
-        return Err("it has no frontmatter Sage can read".into());
+        return Err(NO_FRONTMATTER.into());
     }
     let prompt = fm.body.trim().to_string();
     if prompt.is_empty() {
@@ -114,7 +118,12 @@ pub fn read_agent(path: &Path) -> Result<AgentFile, String> {
 
 /// The `.md` files under `dir` and its folders, sorted. A missing folder gives none.
 pub fn agent_files(dir: &Path) -> Vec<PathBuf> {
-    fn walk(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
+    agent_files_within(dir, MAX_DEPTH)
+}
+
+/// The `.md` files of `dir` and of its folders down to `levels` below it, sorted.
+pub fn agent_files_within(dir: &Path, levels: usize) -> Vec<PathBuf> {
+    fn walk(dir: &Path, depth: usize, levels: usize, out: &mut Vec<PathBuf>) {
         let Ok(entries) = fs::read_dir(dir) else {
             return;
         };
@@ -124,8 +133,8 @@ pub fn agent_files(dir: &Path) -> Vec<PathBuf> {
             };
             let path = entry.path();
             if kind.is_dir() {
-                if depth < MAX_DEPTH {
-                    walk(&path, depth + 1, out);
+                if depth < levels {
+                    walk(&path, depth + 1, levels, out);
                 }
             } else if kind.is_file()
                 && path
@@ -137,7 +146,7 @@ pub fn agent_files(dir: &Path) -> Vec<PathBuf> {
         }
     }
     let mut out = Vec::new();
-    walk(dir, 0, &mut out);
+    walk(dir, 0, levels.min(MAX_DEPTH), &mut out);
     out.sort();
     out
 }
@@ -195,6 +204,30 @@ pub fn agent_model(raw: Option<&str>) -> Option<String> {
         "" | "inherit" => None,
         "sonnet" | "opus" | "haiku" => Some(lower),
         _ => Some(raw.to_string()),
+    }
+}
+
+/// The sol's model for the `model` of an agent file another app wrote, and what to tell the
+/// person when it is not kept. Such a file may name any provider's model, and a sol made of
+/// it runs on Claude: an alias or a Claude id is kept (without an `anthropic/` in front), any
+/// other gives `None` (the default model) and says so.
+pub fn foreign_model(raw: Option<&str>) -> (Option<String>, Option<String>) {
+    let Some(model) = agent_model(raw) else {
+        return (None, None);
+    };
+    let id = model
+        .strip_prefix("anthropic/")
+        .unwrap_or(&model)
+        .to_string();
+    let claude = matches!(id.as_str(), "sonnet" | "opus" | "haiku")
+        || (id.to_ascii_lowercase().starts_with("claude-")
+            && !id.contains(char::is_whitespace)
+            && !id.contains('/'));
+    if claude {
+        (Some(id), None)
+    } else {
+        let note = format!("{model} is not a Claude model, so the sol starts on the default one.");
+        (None, Some(note))
     }
 }
 
