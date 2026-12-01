@@ -2932,6 +2932,31 @@ export const CodeFile = z.discriminatedUnion("state", [
   z.strictObject({ state: z.literal("too_large"), size: z.number().int() }),
 ]);
 export const CodeSaved = z.strictObject({ stamp: z.string() });
+// A search of the files of a sol (the Code screen): the lines that hold the text, one match a
+// line, in the order of their paths. `line` and `column` count from 1.
+export const SearchMatch = z.strictObject({
+  path: z.string(),
+  line: z.number().int(),
+  column: z.number().int(),
+  text: z.string(),
+});
+export const SearchResults = z.strictObject({
+  matches: z.array(SearchMatch),
+  // More matched, or more files exist, than the search went through.
+  truncated: z.boolean(),
+});
+// What git says of a file that differs from the last commit.
+export const GitMark = z.enum(["modified", "added", "deleted", "untracked", "conflict"]);
+export const CodeStatus = z.strictObject({
+  // The folder is in a git repository; false, with no files, when it is not.
+  git: z.boolean(),
+  files: z.array(z.strictObject({ path: z.string(), mark: GitMark })),
+  truncated: z.boolean(),
+});
+export type SearchMatch = z.infer<typeof SearchMatch>;
+export type SearchResults = z.infer<typeof SearchResults>;
+export type GitMark = z.infer<typeof GitMark>;
+export type CodeStatus = z.infer<typeof CodeStatus>;
 // What a terminal of the Code screen tells it (the `terminal` event): text its shell printed,
 // or the end of the shell with its exit code when it has one.
 export const TerminalEvent = z.discriminatedUnion("kind", [

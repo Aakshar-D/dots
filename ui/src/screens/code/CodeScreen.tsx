@@ -4,11 +4,11 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { cn } from "cn";
 import { FileCode, RefreshCw, Save, SquareTerminal, X } from "lucide-react";
-import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Navigate, useBlocker, useNavigate, useParams } from "react-router";
 
 import { CommandError, commands, toCommandError } from "@/api/commands";
-import type { CodeSide, Dot } from "@/api/types";
+import type { CodeSide, Dot, GitMark } from "@/api/types";
 import { EmptyState } from "@/components/EmptyState";
 import { ErrorNote } from "@/components/ErrorNote";
 import {
@@ -29,8 +29,9 @@ import { keys } from "@/lib/query";
 import { ChangesPanel, diffId } from "./ChangesPanel";
 import { CodeEditor, type EditorHandle } from "./CodeEditor";
 import { DiffEditor, type DiffLayout } from "./DiffEditor";
-import { FileTree } from "./FileTree";
+import { FileTree, type TreeChange } from "./FileTree";
 import { languageLabel, languageOf } from "./languages";
+import { SearchPanel } from "./SearchPanel";
 import { TerminalPanel } from "./TerminalPanel";
 
 /// A path's last part.
@@ -100,7 +101,11 @@ export default function CodeScreen() {
               size="icon-sm"
               aria-label="Refresh files"
               title="Refresh files"
-              onClick={() => queryClient.invalidateQueries({ queryKey: ["code", dot.id, "dir"] })}
+              onClick={() => {
+                for (const part of ["dir", "status"]) {
+                  void queryClient.invalidateQueries({ queryKey: ["code", dot.id, part] });
+                }
+              }}
             >
               <RefreshCw aria-hidden />
             </Button>
@@ -163,6 +168,13 @@ const tabKey = (tab: Tab) => `${tab.id}@${tab.version}`;
 /// What a tab is called: a diff says that it is one.
 const tabName = (tab: Tab) => (tab.run ? `${baseName(tab.path)} (changes)` : baseName(tab.path));
 
+type Pane = "files" | "search" | "changes";
+const PANES: { id: Pane; label: string }[] = [
+  { id: "files", label: "Files" },
+  { id: "search", label: "Search" },
+  { id: "changes", label: "Changes" },
+];
+
 /// What stopped a save: the file changed on disk (`conflict`), or anything else.
 type Trouble = { id: string; conflict: boolean; message: string };
 
@@ -177,7 +189,21 @@ function Workbench(props: {
   const [tabs, setTabs] = useState<Tab[]>([]);
   const [active, setActive] = useState<string | null>(null);
   /// The left pane: the folder's files, or the changes of the runs that wait for review.
-  const [pane, setPane] = useState<"files" | "changes">("files");
+  const [pane, setPane] = useState<Pane>("files");
+  /// The search match that was picked last: the editor puts the cursor there.
+  const [goto, setGoto] = useState<{ id: string; line: number; column: number; n: number } | null>(
+    null,
+  );
+  const queryClient = useQueryClient();
+  // What git says changed in the folder, for the marks in the tree.
+  const status = useQuery({
+    queryKey: keys.codeStatus(dot.id),
+    queryFn: () => commands.codeStatus(dot.id),
+  });
+  const marks = useMemo(
+    () => new Map<string, GitMark>((status.data?.files ?? []).map((f) => [f.path, f.mark])),
+    [status.data],
+  );
   /// The ids of the file tabs with changes that are not saved.
   const [dirty, setDirty] = useState<string[]>([]);
   const [saving, setSaving] = useState(false);
@@ -279,6 +305,7 @@ function Workbench(props: {
       stamps.current.set(key, saved.stamp);
       editor.current?.markSaved(key);
       setTrouble(null);
+      void queryClient.invalidateQueries({ queryKey: keys.codeStatus(dot.id) });
     } catch (e) {
       const error = e instanceof CommandError ? e : toCommandError(e);
       setTrouble({ id: fileTab.id, conflict: error.kind === "conflict", message: error.message });
@@ -297,6 +324,38 @@ function Workbench(props: {
     setTrouble(null);
   }
 
+  /// The file tabs of `path`, or of files in it when it is a folder.
+  const tabsOf = (path: string) =>
+    tabs.filter((t) => !t.run && (t.path === path || t.path.startsWith(`${path}/`)));
+
+  /// Why `path` cannot be renamed or deleted now: a tab of it has changes that are not saved.
+  function blocked(path: string): string | null {
+    const unsaved = tabsOf(path).find((t) => dirty.includes(t.id));
+    return unsaved ? `Save or close ${baseName(unsaved.path)} first.` : null;
+  }
+
+  /// The tree made, renamed or deleted something: a new file is opened, and the tabs of what
+  /// was renamed or deleted are closed, since their file is no longer at that path.
+  function onTreeChange(change: TreeChange) {
+    if (change.kind === "created") {
+      if (!change.dir) open(change.path);
+      return;
+    }
+    const gone = new Set(tabsOf(change.path).map((t) => t.id));
+    if (gone.size === 0) return;
+    const rest = tabs.filter((t) => !gone.has(t.id));
+    for (const t of tabs) if (gone.has(t.id)) stamps.current.delete(tabKey(t));
+    setTabs(rest);
+    setTrouble((now) => (now && gone.has(now.id) ? null : now));
+    if (active !== null && gone.has(active)) setActive(rest.at(-1)?.id ?? null);
+  }
+
+  /// Opens the file at a search match.
+  function openAt(path: string, line: number, column: number) {
+    open(path);
+    setGoto((now) => ({ id: path, line, column, n: (now?.n ?? 0) + 1 }));
+  }
+
   const isDirty = fileTab !== null && dirty.includes(fileTab.id);
   const mine = trouble && fileTab && trouble.id === fileTab.id ? trouble : null;
   const closingTab = tabs.find((t) => t.id === closing) ?? null;
@@ -305,7 +364,7 @@ function Workbench(props: {
     <div className="flex min-h-0 flex-1">
       <aside className="flex w-56 shrink-0 flex-col border-r bg-card/40">
         <div className="flex shrink-0 gap-1 border-b p-1">
-          {(["files", "changes"] as const).map((which) => (
+          {PANES.map(({ id: which, label }) => (
             <button
               key={which}
               type="button"
@@ -317,13 +376,13 @@ function Workbench(props: {
               }
               onClick={() => setPane(which)}
               className={cn(
-                "flex flex-1 items-center justify-center gap-1.5 rounded-md px-2 py-1 text-[13px] focus-visible:outline-2 focus-visible:outline-ring",
+                "flex flex-1 items-center justify-center gap-1 rounded-md px-1 py-1 text-[13px] focus-visible:outline-2 focus-visible:outline-ring",
                 pane === which
                   ? "bg-accent font-medium text-accent-foreground"
                   : "text-muted-foreground hover:bg-accent",
               )}
             >
-              {which === "files" ? "Files" : "Changes"}
+              {label}
               {which === "changes" && reviews.length > 0 && (
                 <Badge className="h-4 min-w-4 bg-needs px-1 text-[10px] text-needs-foreground">
                   {reviews.length}
@@ -333,7 +392,16 @@ function Workbench(props: {
           ))}
         </div>
         {pane === "files" ? (
-          <FileTree dotId={dot.id} active={fileTab?.id ?? null} onOpen={open} />
+          <FileTree
+            dotId={dot.id}
+            active={fileTab?.id ?? null}
+            onOpen={open}
+            marks={marks}
+            blocked={blocked}
+            onChange={onTreeChange}
+          />
+        ) : pane === "search" ? (
+          <SearchPanel dotId={dot.id} onOpen={openAt} />
         ) : (
           <ChangesPanel runs={reviews} active={active} onOpen={openDiff} />
         )}
@@ -439,6 +507,11 @@ function Workbench(props: {
                 keep={tabs.map(tabKey)}
                 onDirty={onDirty}
                 onSave={() => void save()}
+                reveal={
+                  goto && showing && goto.id === fileTab?.id
+                    ? { key: key!, line: goto.line, column: goto.column, n: goto.n }
+                    : null
+                }
               />
             </div>
           )}

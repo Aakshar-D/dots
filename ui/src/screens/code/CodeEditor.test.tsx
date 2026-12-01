@@ -74,6 +74,37 @@ describe("the editor", () => {
     expect(ref.current!.text("b.md@1")).toBeNull();
   });
 
+  it("puts the cursor where it is told to, once for each telling, and never past the text", () => {
+    const { rerender, props, editor } = mount("one\ntwo\nthree");
+    const at = (line: number, column: number, n: number) =>
+      rerender(
+        <CodeEditor
+          {...props}
+          docKey="a.md@0"
+          keep={["a.md@0"]}
+          reveal={{ key: "a.md@0", line, column, n }}
+        />,
+      );
+    at(2, 2, 1);
+    expect(editor().state.selection.main.head).toBe(5);
+    // The person moves on; drawing again with the same telling does not pull the cursor back.
+    act(() => editor().dispatch({ selection: { anchor: 0 } }));
+    at(2, 2, 1);
+    expect(editor().state.selection.main.head).toBe(0);
+    at(99, 99, 2);
+    expect(editor().state.selection.main.head).toBe(13);
+    // A place in another document is not this one to show.
+    rerender(
+      <CodeEditor
+        {...props}
+        docKey="a.md@0"
+        keep={["a.md@0"]}
+        reveal={{ key: "b.md@1", line: 1, column: 1, n: 3 }}
+      />,
+    );
+    expect(editor().state.selection.main.head).toBe(13);
+  });
+
   it("saves on Ctrl+S", () => {
     const { editor, onSave } = mount("one");
     act(() => {

@@ -1042,6 +1042,39 @@
   "CodeSaved": {
     "stamp": "1760011260000000000-9"
   },
+  "CodeStatus": [
+    {
+      "files": [
+        {
+          "mark": "modified",
+          "path": "README.md"
+        },
+        {
+          "mark": "added",
+          "path": "src/new.rs"
+        },
+        {
+          "mark": "deleted",
+          "path": "old.txt"
+        },
+        {
+          "mark": "untracked",
+          "path": "notes.md"
+        },
+        {
+          "mark": "conflict",
+          "path": "merge.rs"
+        }
+      ],
+      "git": true,
+      "truncated": false
+    },
+    {
+      "files": [],
+      "git": false,
+      "truncated": false
+    }
+  ],
   "Commands": [
     "startup_error",
     "status",
@@ -1179,6 +1212,11 @@
     "code_read",
     "code_write",
     "run_file_sides",
+    "code_search",
+    "code_status",
+    "code_create",
+    "code_rename",
+    "code_delete",
     "terminal_open",
     "terminal_write",
     "terminal_resize",
@@ -14517,6 +14555,17 @@
     ],
     "limit": 30,
     "text": "lisbon ho"
+  },
+  "SearchResults": {
+    "matches": [
+      {
+        "column": 9,
+        "line": 12,
+        "path": "src/main.rs",
+        "text": "let count = 42;"
+      }
+    ],
+    "truncated": false
   },
   "SeenChat": [
     {

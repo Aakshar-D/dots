@@ -118,6 +118,9 @@ export function CodeEditor(props: {
   keep: string[];
   onDirty: (key: string, dirty: boolean) => void;
   onSave: () => void;
+  /// A place to put the cursor at and bring into view, in the document `key`: a search match
+  /// that was picked. `n` is new for each pick, so the same place can be picked again.
+  reveal?: { key: string; line: number; column: number; n: number } | null;
 }) {
   const { docKey, name, text } = props;
   const host = useRef<HTMLDivElement>(null);
@@ -234,6 +237,26 @@ export function CodeEditor(props: {
     // `text` and `name` belong to the key: a key's document is made once.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [docKey]);
+
+  const revealed = useRef(0);
+  const reveal = props.reveal;
+  useEffect(() => {
+    const shownView = view.current;
+    if (!reveal || !shownView || reveal.key !== docKey || reveal.n === revealed.current) return;
+    revealed.current = reveal.n;
+    const doc = shownView.state.doc;
+    const line = doc.line(Math.min(Math.max(reveal.line, 1), doc.lines));
+    const at = Math.min(line.from + Math.max(reveal.column - 1, 0), line.to);
+    shownView.dispatch({
+      selection: { anchor: at },
+      effects: EditorView.scrollIntoView(at, { y: "center" }),
+    });
+    shownView.focus();
+    // Kept with the document too: in development React runs every effect twice, and the view
+    // made the second time starts from the kept state.
+    const mine = docs.current.get(docKey);
+    if (mine) mine.state = shownView.state;
+  }, [reveal, docKey]);
 
   const keep = props.keep.join("\n");
   useEffect(() => {

@@ -192,3 +192,56 @@ can make this PC run a command of its own choosing. So:
 - One terminal at a time on the screen, of a fixed height; no tabs of terminals, no split.
 - The shell cannot be chosen. No link from a path a command printed to the file.
 - A terminal does not outlive the Code screen.
+
+## 7. Slice 4: search, git marks, and making, renaming and deleting
+
+### 7.1 Commands
+
+| Command | Takes | Answers |
+|---|---|---|
+| `code_search` | `dot_id`, `query`, `case_sensitive` | `SearchResults`: the lines that hold the text, one match a line, in the order of their paths; at most 500, `truncated` says more exist. |
+| `code_status` | `dot_id` | `CodeStatus`: whether the folder is in a git repository, and its files that differ from the last commit, each `modified`, `added`, `deleted`, `untracked` or `conflict`. |
+| `code_create` | `dot_id`, `path`, `dir` | nothing. Makes an empty file, or a folder. |
+| `code_rename` | `dot_id`, `from`, `to` | nothing. Renames or moves. |
+| `code_delete` | `dot_id`, `path` | nothing. Deletes for good, after a native question. |
+
+Search skips what git ignores (also in a folder that is no repository but has a `.gitignore`),
+`.git`, files that are not text and files over 2 MB, and reads at most 20,000 files.
+
+The status is `git status --porcelain=v1` run in the folder. A folder inside a larger
+repository sees its own files by its own paths. With no repository, or no git, `git` is false.
+
+### 7.2 Safety
+
+- A new name is one plain name: no `/`, `\`, `:`, no control characters, not `.git`, no space
+  at either end. The folder it goes in must resolve inside the folder of the sol (section 2).
+- Create and rename never write over what is there: a taken name answers `conflict`.
+- Rename and delete act on the entry itself. A link is renamed or removed; what it leads to
+  is not touched.
+- A delete cannot be undone and does not go to the Recycle Bin or the Trash. So the app asks
+  first in a native dialog that names the full path and, for a folder, how many files are in
+  it. A no answers `cancelled` and deletes nothing. The webview cannot delete without it.
+- The folder of the sol itself can be neither renamed nor deleted from here.
+
+### 7.3 The screen
+
+- The left pane has a third view, **Search**, between Files and Changes: a box, **Match
+  case**, and the lines found, grouped by file. It searches once the typing pauses, from 2
+  characters. A line opens its file with the cursor at the match.
+- The tree marks each changed file with a letter (M changed, A added, U new, ! in conflict)
+  and its colour, and each folder that holds a change with a dot. The marks are read again
+  after a save, a change made from the tree, and **Refresh files**.
+- **New file** and **New folder** on top of the tree make one in the folder of the sol. Each
+  entry has a menu: **New file here** and **New folder here** (a folder), **Rename**,
+  **Delete**. A name is asked for in a small dialog; the refusal of the core shows under the
+  box. A new file is opened.
+- A file with a tab that has unsaved changes is not renamed or deleted: the screen says to
+  save or close it first. Otherwise the tabs of a renamed or deleted file, or of the files in
+  such a folder, are closed.
+
+### 7.4 Not in slice 4
+
+- Search is plain text: no regular expressions, no whole-word, no replace.
+- A deleted file has no row to mark; a renamed file is marked as git reports it.
+- No drag and drop in the tree, no copy, no multi-select.
+- The marks do not follow git by themselves between the moments listed above.

@@ -135,7 +135,9 @@ describe("the Code screen", () => {
       expect(
         within(await tree())
           .getAllByRole("button")
-          .map((b) => b.textContent),
+          .map((b) => b.textContent)
+          // Each entry also has a menu button, which has no text.
+          .filter(Boolean),
       ).toEqual(["src", "logo.png", "README.md"]),
     );
     expect(backend.callsTo("code_list")[0]).toEqual({ dotId: "d1", dir: "" });

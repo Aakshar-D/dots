@@ -32,6 +32,7 @@ use dots_core::browser::BrowserStatus;
 use dots_core::checkpoint::{ChangesPreview, RunChanges, UndoOutcome};
 use dots_core::claude_agents::{AgentImport, ScannedAgent};
 use dots_core::code_files::{CodeFile, CodeListing, CodeSaved, FileSides};
+use dots_core::code_work::{CodeStatus, Doomed, SearchResults};
 use dots_core::connectors::{self, ConnectorEntry, RuntimeCheck};
 use dots_core::inbox::InboxKey;
 use dots_core::intents::{IntentFields, IntentsView};
@@ -1441,6 +1442,84 @@ pub async fn run_file_sides(
     path: String,
 ) -> Res<FileSides> {
     Ok(state.rt()?.run_file_sides(&run_id, &path).await?)
+}
+
+/// The lines of a sol's files that hold `query`, for the Code screen's search.
+#[tauri::command]
+pub async fn code_search(
+    state: State<'_, AppState>,
+    dot_id: String,
+    query: String,
+    case_sensitive: bool,
+) -> Res<SearchResults> {
+    Ok(state
+        .rt()?
+        .code_search(&dot_id, &query, case_sensitive)
+        .await?)
+}
+
+/// What git says changed in a sol's folder, for the marks in the Code screen's tree.
+#[tauri::command]
+pub async fn code_status(state: State<'_, AppState>, dot_id: String) -> Res<CodeStatus> {
+    Ok(state.rt()?.code_status(&dot_id).await?)
+}
+
+/// Makes an empty file (or, with `dir`, a folder) in a sol's folder. Nothing is written over.
+#[tauri::command]
+pub async fn code_create(
+    state: State<'_, AppState>,
+    dot_id: String,
+    path: String,
+    dir: bool,
+) -> Res<()> {
+    Ok(state.rt()?.code_create(&dot_id, &path, dir).await?)
+}
+
+/// Renames or moves a file or folder inside a sol's folder. Nothing is written over.
+#[tauri::command]
+pub async fn code_rename(
+    state: State<'_, AppState>,
+    dot_id: String,
+    from: String,
+    to: String,
+) -> Res<()> {
+    Ok(state.rt()?.code_rename(&dot_id, &from, &to).await?)
+}
+
+/// The question before a delete on the Code screen: what goes, and that it is gone for good.
+pub fn code_delete_question(root: &std::path::Path, path: &str, doomed: &Doomed) -> String {
+    let what = match (doomed.dir, doomed.files) {
+        (false, _) => "this file".to_string(),
+        (true, 0) => "this empty folder".to_string(),
+        (true, 1) => "this folder and the file in it".to_string(),
+        (true, n) if n >= 1000 => "this folder and the more than 999 files in it".to_string(),
+        (true, n) => format!("this folder and the {n} files in it"),
+    };
+    format!(
+        "Sage will delete {what} for good:\n\n{}\n\nIt does not go to the Recycle Bin or the Trash.",
+        root.join(path).display()
+    )
+}
+
+/// The title of the question before a delete on the Code screen.
+pub const CODE_DELETE_TITLE: &str = "Delete for good?";
+
+/// Deletes a file or a folder of a sol's folder for good. It cannot be undone, so it is asked
+/// about in a native dialog first, and a refusal answers `cancelled` with nothing deleted.
+#[tauri::command]
+pub async fn code_delete(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    dot_id: String,
+    path: String,
+) -> Res<()> {
+    let rt = state.rt()?;
+    let (root, doomed) = rt.code_doomed(&dot_id, &path).await?;
+    let question = code_delete_question(&root, &path, &doomed);
+    if !confirm::ask(&app, CODE_DELETE_TITLE, question).await {
+        return Err(CmdError::cancelled("nothing was deleted"));
+    }
+    Ok(rt.code_delete(&dot_id, &path).await?)
 }
 
 /// Opens a terminal in a sol's folder and answers its id; what the shell prints, and its end,
