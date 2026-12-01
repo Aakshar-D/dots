@@ -168,8 +168,9 @@ impl SessionPort for FakeSession {
     fn question(&self, _turn: u64, _text: &str) {}
     fn end_of_reply(&self, _turn: u64, _then: dots_voice::After) {}
     fn filler(&self, _turn: u64, _text: &str) {}
-    fn answered(&self, _text: &str) -> Option<u64> {
-        None
+    fn answered(&self, text: &str) -> Option<u64> {
+        self.push(format!("answered {text}"));
+        Some(1)
     }
     fn state(&self) -> State {
         self.state.lock().unwrap().unwrap_or(State::Idle)
@@ -295,10 +296,16 @@ struct QuietMind {
     /// The approvals `offer` was asked about, and the question it answers each with.
     offers: Mutex<Vec<String>>,
     question: Mutex<Option<String>>,
+    /// The names of the documents attached, in order.
+    attached: Mutex<Vec<String>>,
 }
 
 #[async_trait]
 impl MindPort for QuietMind {
+    fn attach(&self, documents: Vec<dots_core::open_dot::documents::Attached>) {
+        let mut attached = self.attached.lock().unwrap();
+        attached.extend(documents.into_iter().map(|d| d.name));
+    }
     async fn hear(&self, _: &str, view: &View, out: &UnboundedSender<MindEvent>) {
         self.views.lock().unwrap().push(view.clone());
         if let Some(run_id) = self.hands.lock().unwrap().take() {
@@ -453,6 +460,53 @@ async fn off_builds_nothing() {
             ..
         })
     ));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_typed_message_goes_to_the_session_with_its_documents() {
+    let r = rig(Mode::Normal).await;
+    // Not ready: refused, and said why.
+    let refused = r.svc.say("hello", Vec::new()).await.unwrap_err();
+    assert_eq!(refused.message, NOT_READY);
+    r.svc.enable(true).await.unwrap();
+    let session = r.factory.session(0);
+    let sent = |s: &FakeSession| {
+        s.calls()
+            .into_iter()
+            .filter(|c| c.starts_with("answered "))
+            .collect::<Vec<_>>()
+    };
+    // Nothing to send, or too much of it.
+    assert_eq!(
+        r.svc.say("  \n ", Vec::new()).await.unwrap_err().message,
+        SAY_EMPTY
+    );
+    let long = "a".repeat(SAY_BYTES + 1);
+    assert_eq!(
+        r.svc.say(&long, Vec::new()).await.unwrap_err().message,
+        SAY_TOO_LONG
+    );
+    // A document that cannot be read: nothing is sent.
+    let missing = r.root.join("gone.txt").to_string_lossy().into_owned();
+    let refused = r.svc.say("read this", vec![missing]).await.unwrap_err();
+    assert_eq!(refused.message, dots_core::open_dot::documents::NOT_A_FILE);
+    assert!(sent(&session).is_empty());
+    // A message with a link and a document: the words as typed, the document attached.
+    let plan = r.root.join("plan.md");
+    std::fs::write(&plan, "Ship on Friday.").unwrap();
+    let plan = plan.to_string_lossy().into_owned();
+    r.svc
+        .say("  see https://example.com/a?b=1 ", vec![plan])
+        .await
+        .unwrap();
+    assert_eq!(
+        sent(&session),
+        vec!["answered see https://example.com/a?b=1".to_string()]
+    );
+    assert_eq!(
+        *r.host.mind.attached.lock().unwrap(),
+        vec!["plan.md".to_string()]
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

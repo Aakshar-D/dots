@@ -1081,7 +1081,7 @@ fn plain_url(url: &str) -> String {
 /// Characters that are not seen but can change how text reads: controls, line and paragraph
 /// separators, and format characters (zero-width and direction marks, the soft hyphen,
 /// interlinear annotation marks, and the tag characters that can spell hidden text).
-fn is_hidden(c: char) -> bool {
+pub(crate) fn is_hidden(c: char) -> bool {
     c.is_control()
         || matches!(
             c,

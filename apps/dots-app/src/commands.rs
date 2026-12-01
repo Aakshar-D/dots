@@ -3383,6 +3383,18 @@ pub fn voice_pick(voice: State<'_, VoiceHandle>, index: u32, seq: u64) -> Res<()
     Ok(())
 }
 
+/// A message typed on the stage, with the full paths of the documents attached to it: it
+/// is taken as a spoken sentence is. Refused when it is empty or too long, when a document
+/// cannot be read, and while Open Sage is not ready.
+#[tauri::command]
+pub async fn voice_say(
+    voice: State<'_, VoiceHandle>,
+    text: String,
+    documents: Vec<String>,
+) -> Res<()> {
+    voice.get()?.say(&text, documents).await
+}
+
 /// The account, workspace, screen and conversation the person is looking at. Cheap, also
 /// with voice off (it is only kept); a field over 256 bytes is refused.
 #[tauri::command]

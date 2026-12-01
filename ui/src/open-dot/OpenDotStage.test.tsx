@@ -70,7 +70,7 @@ const originalMatchMedia = window.matchMedia;
 
 beforeEach(() => {
   voiceStore.reset();
-  for (const cmd of ["voice_close", "voice_stop", "voice_pick", "voice_open"]) {
+  for (const cmd of ["voice_close", "voice_stop", "voice_pick", "voice_open", "voice_say"]) {
     backend.on(cmd, () => null);
   }
 });
@@ -293,6 +293,88 @@ describe("the Open Sage stage", () => {
     expect(stage()).toBeNull();
   });
 
+  it("sends a typed message on Enter, as it was typed, and empties the box", async () => {
+    const user = userEvent.setup();
+    render(<OpenDotStage />);
+    show({ state: "listening", micOpen: true });
+    const box = screen.getByRole("textbox", { name: "Message to Sage" });
+    const send = screen.getByRole("button", { name: "Send to Sage" });
+    expect(send).toBeDisabled();
+    // Shift+Enter is a new line, and digits typed here pick no option.
+    show({ ask: { question: "Which sol?", options: ["Backup", "Research"], seq: 3 } });
+    await user.type(box, "  ask research about https://example.com/a?b=1{Shift>}{Enter}{/Shift}2 pages ");
+    expect(backend.callsTo("voice_say")).toEqual([]);
+    expect(backend.callsTo("voice_pick")).toEqual([]);
+    await user.keyboard("{Enter}");
+    expect(backend.callsTo("voice_say")).toEqual([
+      { text: "ask research about https://example.com/a?b=1\n2 pages", documents: [] },
+    ]);
+    await vi.waitFor(() => expect(box).toHaveValue(""));
+    // Nothing typed: nothing sent.
+    await user.type(box, "   {Enter}");
+    expect(backend.callsTo("voice_say")).toHaveLength(1);
+  });
+
+  it("attaches documents to the message, and keeps what was typed when sending fails", async () => {
+    const user = userEvent.setup();
+    const error = vi.spyOn(toast, "error").mockImplementation(() => "");
+    backend.on("dialog_open", () => ["C:\\docs\\plan.md", "C:\\docs\\old notes.txt"]);
+    render(<OpenDotStage />);
+    show({ state: "listening", micOpen: true });
+    await user.click(screen.getByRole("button", { name: "Attach documents" }));
+    expect(backend.callsTo("dialog_open")[0]).toMatchObject({ multiple: true, directory: false });
+    const chips = await screen.findByRole("list", { name: "Attached documents" });
+    expect(within(chips).getByText("plan.md")).toBeVisible();
+    // The same file picked again is one; a document alone is not a message.
+    await user.click(screen.getByRole("button", { name: "Attach documents" }));
+    await vi.waitFor(() => expect(backend.callsTo("dialog_open")).toHaveLength(2));
+    expect(within(chips).getAllByRole("listitem")).toHaveLength(2);
+    expect(screen.getByRole("button", { name: "Send to Sage" })).toBeDisabled();
+    await user.click(screen.getByRole("button", { name: "Remove old notes.txt" }));
+    expect(within(chips).getAllByRole("listitem")).toHaveLength(1);
+
+    backend.on("voice_say", () => {
+      throw { kind: "invalid", message: "One of those is not a file Sage can read." };
+    });
+    const box = screen.getByRole("textbox", { name: "Message to Sage" });
+    await user.type(box, "sum this up{Enter}");
+    await vi.waitFor(() => expect(error).toHaveBeenCalled());
+    expect(box).toHaveValue("sum this up");
+    expect(within(chips).getByText("plan.md")).toBeVisible();
+
+    backend.on("voice_say", () => null);
+    await user.click(screen.getByRole("button", { name: "Send to Sage" }));
+    expect(backend.callsTo("voice_say").at(-1)).toEqual({
+      text: "sum this up",
+      documents: ["C:\\docs\\plan.md"],
+    });
+    await vi.waitFor(() => expect(screen.queryByRole("list", { name: "Attached documents" })).toBeNull());
+    error.mockRestore();
+  });
+
+  it("stays while a message is being typed, and goes once the box is left empty", () => {
+    vi.useFakeTimers();
+    render(<OpenDotStage />);
+    show({ state: "listening", micOpen: true });
+    const box = screen.getByRole("textbox", { name: "Message to Sage" });
+    // The stage never takes the focus by itself.
+    expect(document.activeElement).toBe(document.body);
+    act(() => box.focus());
+    fireEvent.change(box, { target: { value: "ask res" } });
+    // Sage stopped listening long ago: the stage is still there.
+    show({ state: "idle", micOpen: false });
+    act(() => void vi.advanceTimersByTime(LINGER_MS * 4));
+    expect(stage()).toBeVisible();
+    // Left with words in it: still there.
+    act(() => box.blur());
+    act(() => void vi.advanceTimersByTime(LINGER_MS * 4));
+    expect(stage()).toBeVisible();
+    // Emptied and left: it goes after the usual wait.
+    fireEvent.change(box, { target: { value: "" } });
+    act(() => void vi.advanceTimersByTime(LINGER_MS + LEAVE_MS));
+    expect(stage()).toBeNull();
+  });
+
   it("Close closes too", () => {
     render(<OpenDotStage />);
     show({ state: "listening", micOpen: true });
@@ -368,6 +450,7 @@ describe("the Open Sage stage", () => {
       voiceOpen: async () => null,
       voiceClose: async () => null,
       voiceStop: async () => null,
+      voiceSay: async () => null,
       voicePick: () => Promise.reject(new Error("Sage is not asking anything now.")),
     };
     render(<OpenDotStage act={act_} />);
@@ -753,7 +836,7 @@ describe("the Open Sage stage", () => {
     expect(footer()).toBe("Looking at your workspace…");
   });
 
-  it("is reached by Tab in order: The Breath, the options, Enlarge, then Close", async () => {
+  it("is reached by Tab in order: The Breath, the options, the box to type in, Enlarge, then Close", async () => {
     const user = userEvent.setup();
     render(
       <>
@@ -767,6 +850,9 @@ describe("the Open Sage stage", () => {
       screen.getByRole("button", { name: "Listen" }),
       screen.getByRole("button", { name: "A" }),
       screen.getByRole("button", { name: "B" }),
+      screen.getByRole("button", { name: "Attach documents" }),
+      screen.getByRole("textbox", { name: "Message to Sage" }),
+      // Send is skipped while there is nothing to send.
       screen.getByRole("button", { name: "Enlarge Open Sage" }),
       screen.getByRole("button", { name: "Close" }),
     ];

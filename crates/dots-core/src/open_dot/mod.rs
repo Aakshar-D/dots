@@ -12,6 +12,7 @@
 
 pub mod act;
 pub mod desk;
+pub mod documents;
 pub mod memory;
 pub mod picture;
 pub mod prompt;
@@ -38,7 +39,7 @@ use act::{
     DOT_GONE, HANDLED,
 };
 use picture::{Picture, View, NAME_BYTES};
-use prompt::{prompt, Turn, INSTRUCTIONS};
+use prompt::{prompt_with, Turn, INSTRUCTIONS};
 use quick::{
     asks_for_a_deed, common_word, firm_for_another, firm_yes, quick, status_ask, unclear_yes,
     words_of, ConfirmKind, Quick, StatusAsk,
@@ -172,6 +173,7 @@ const STEP_THINKING: &str = "Thinking it over";
 const STEP_NEEDS: &str = "Checking what needs you";
 const STEP_SETUP: &str = "Working out the new sol";
 const STEP_REMEMBER: &str = "Saving that to memory";
+const STEP_READING: &str = "Reading what you attached";
 
 /// Turns and what waits are forgotten after this long without a turn.
 pub const IDLE_FORGET: Duration = Duration::from_secs(600);
@@ -278,6 +280,11 @@ struct State {
     /// A conversation is under way: a turn began and nothing was forgotten since. The turn
     /// that finds it off is the first of a conversation (`Mind::begin`).
     talking: bool,
+    /// The documents the person attached in this conversation (`Mind::attach`): told to the
+    /// model with every request until the conversation is forgotten.
+    documents: Vec<documents::Attached>,
+    /// Documents were attached since the last request: the next one shows that it reads them.
+    attached: bool,
 }
 
 impl State {
@@ -285,6 +292,8 @@ impl State {
     /// The conversation is over: the next turn begins another.
     fn forget(&mut self) -> bool {
         self.turns.clear();
+        self.documents.clear();
+        self.attached = false;
         self.spoke_of = None;
         self.talking = false;
         self.last_said.clear();
@@ -634,6 +643,23 @@ impl Mind {
         *lock(&self.desk) = desk;
     }
 
+    /// The person attached `new` to the message they are about to send: the documents are told
+    /// to the model from the next request on, for as long as the conversation lasts. Only the
+    /// newest `documents::MAX_DOCUMENTS` are kept.
+    pub fn attach(&self, new: Vec<documents::Attached>) {
+        if new.is_empty() {
+            return;
+        }
+        let mut s = lock(&self.state);
+        documents::attach(&mut s.documents, new);
+        s.attached = true;
+    }
+
+    /// How many documents the conversation holds.
+    pub fn attached(&self) -> usize {
+        lock(&self.state).documents.len()
+    }
+
     /// One spoken turn. Events go to `out` in the order `MindEvent` describes; returns when the
     /// turn is over. A newer `hear` or `pick` ends this one: its remaining events are not sent.
     /// Nothing fails here: a failure is said as a sentence.
@@ -840,7 +866,14 @@ impl Mind {
             let idle = s
                 .last_heard
                 .is_some_and(|at| now.duration_since(at) > self.idle_forget);
+            // Documents attached to the message that begins this turn are its own: they
+            // stay when the conversation before it is forgotten.
+            let attached = (idle && s.attached).then(|| std::mem::take(&mut s.documents));
             let forgot = idle && s.forget();
+            if let Some(documents) = attached {
+                s.documents = documents;
+                s.attached = true;
+            }
             s.last_heard = Some(now);
             let fresh = !std::mem::replace(&mut s.talking, true);
             s.turn += 1;
@@ -1614,10 +1647,21 @@ impl Mind {
                 }
             }
         };
+        let (turns, attached, fresh) = {
+            let mut s = lock(&self.state);
+            let fresh = std::mem::take(&mut s.attached);
+            (s.turns.clone(), s.documents.clone(), fresh)
+        };
+        if fresh {
+            o.step(STEP_READING);
+        }
         o.step(STEP_THINKING);
-        let turns = lock(&self.state).turns.clone();
         // What was learned about the person comes first, so the answer is theirs.
-        let asking = format!("{}{}", self.memory.text(), prompt(&picture, &turns, heard));
+        let asking = format!(
+            "{}{}",
+            self.memory.text(),
+            prompt_with(&picture, &turns, &attached, heard)
+        );
         self.memory.heard(heard);
         let model = settings.open_dot_model.clone();
         lock(&self.state).model = Some(model.clone());

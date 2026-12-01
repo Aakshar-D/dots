@@ -279,6 +279,10 @@ enum Rest {
 /// The longest a `View` field may be, in bytes.
 const VIEW_FIELD_MAX: usize = 256;
 const VIEW_TOO_LONG: &str = "That view is too long.";
+pub const SAY_EMPTY: &str = "Type a message first.";
+pub const SAY_TOO_LONG: &str = "That message is too long. Shorten it and send it again.";
+/// Longest typed message, in bytes: as much as Sage takes of one spoken message.
+pub const SAY_BYTES: usize = 4000;
 const NO_SUCH_VOICE: &str = "Pick one of the ten voices.";
 const BAD_SPEED: &str = "Speaking speed must be between 0.8 and 1.4.";
 
@@ -1142,6 +1146,36 @@ impl Service {
         }
     }
 
+    /// A typed message, with the full paths of the documents attached to it: it is taken as
+    /// a spoken sentence is, and the documents are read here, before the turn begins.
+    /// Refused when it is empty or longer than `SAY_BYTES`, when a document cannot be read
+    /// (nothing is sent then), and while Open Sage is not ready.
+    pub async fn say(&self, text: &str, documents: Vec<String>) -> Result<(), CmdError> {
+        let text = text.trim();
+        if text.is_empty() {
+            return Err(CmdError::invalid(SAY_EMPTY));
+        }
+        if text.len() > SAY_BYTES {
+            return Err(CmdError::invalid(SAY_TOO_LONG));
+        }
+        if self.bridge().is_none() {
+            return Err(CmdError::invalid(NOT_READY));
+        }
+        let attached = if documents.is_empty() {
+            Vec::new()
+        } else {
+            tokio::task::spawn_blocking(move || dots_core::open_dot::documents::read(&documents))
+                .await
+                .map_err(|_| CmdError::internal("the documents could not be read"))?
+                .map_err(CmdError::invalid)?
+        };
+        // The session may have ended while the documents were read.
+        match self.bridge() {
+            Some(bridge) if bridge.typed(text, attached) => Ok(()),
+            _ => Err(CmdError::invalid(NOT_READY)),
+        }
+    }
+
     /// The account, workspace and screen the person looks at. Cheap, and fine with voice off:
     /// it is only kept, and the next session's turns see it. A field longer than 256 bytes is
     /// refused.
@@ -1848,6 +1882,10 @@ impl MindPort for RuntimeMind {
 
     fn warm(&self) {
         self.0.open_dot().warm();
+    }
+
+    fn attach(&self, documents: Vec<dots_core::open_dot::documents::Attached>) {
+        self.0.open_dot().attach(documents);
     }
 
     async fn offer(&self, approval_id: &str, view: &View) -> Option<dots_core::open_dot::Offer> {

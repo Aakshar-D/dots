@@ -237,6 +237,21 @@ Steps 1 to 28 were written after step 3 (app wiring). Steps 29 to 57 were added 
     - Ask something that ends with a follow-up listen ("What needs me?") and stay silent through it. Should: the microphone closes without a word; no line about the microphone.
     - Ask something that ends in a yes-or-no question and stay silent. Should: after 20 seconds Sage says "No answer, so I did nothing.", never the microphone line.
 
+## Typing, links and documents
+
+60. Open the stage with the hotkey and click into the box at its bottom. Type **"what needs me"** and press Enter.
+    - Should: your words show as heard, Sage answers aloud as it does when you say it, and the box is empty again.
+    - Start typing a long message and stop for ten seconds. Should: the stage stays up, also after the microphone has closed.
+    - Press Esc with words in the box. Should: the stage closes; opened again, the box is empty.
+61. Paste a long web address with a path and a query into the box and type **"ask the research sol to read"** before it. Should: Sage's question (or what it says it sent) carries the address whole, and the message in the sol's conversation has it letter for letter.
+62. Click the paperclip and pick a short text file and a PDF.
+    - Should: two chips with the files' names. Remove one with its ✕ and add it again. With nothing typed, Send is off.
+    - Type **"what does the text file say"** and send. Should: the enlarged stage lists "Reading what you attached", and the answer is from the file.
+    - Ask by voice **"and how long is it?"**. Should: Sage still knows the file.
+    - Type **"what is in the PDF"**. Should: Sage says it cannot read that file itself and offers to pass it to a sol.
+    - Close the stage, open it and ask about the file. Should: Sage no longer knows it.
+    - Attach a file, then delete it on disk before you send. Should: an error says one of those is not a file Sage can read, and your words and the chip are still in the box.
+
 ## When you are done
 
-60. If you used a scratch folder, quit the development build and delete `C:\dev\dots-hand-check`. Nothing heard or said was written there or in the logs; the logs only say that turns happened and how long things took.
+63. If you used a scratch folder, quit the development build and delete `C:\dev\dots-hand-check`. Nothing heard or said was written there or in the logs; the logs only say that turns happened and how long things took.
