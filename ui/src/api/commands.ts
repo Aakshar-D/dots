@@ -900,6 +900,9 @@ export const commands = {
   /// A click on option `index` (0-based) of question `seq` (the `seq` of the `ask` event the
   /// options were rendered from). A pick for any other question is ignored.
   voicePick: (index: number, seq: number) => call(nothing, "voice_pick", { index, seq }),
+  /// A message typed on the stage, with the full paths of the documents attached to it.
+  voiceSay: (text: string, documents: string[]) =>
+    call(nothing, "voice_say", { text, documents }),
   /// What the person is looking at, for the next things they say.
   voiceView: (view: T.View) => call(nothing, "voice_view", { view }),
   /// Says "Hi, I'm Dot." in that voice, then goes back to the saved one. Rejects with kind

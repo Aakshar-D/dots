@@ -32,6 +32,24 @@ While Sage works on what you said, the enlarged stage lists each step under your
 
  A list Sage showed stays 10 seconds after it rests, and goes at once when you say the next thing.
 
+## Type to Sage, with links and documents
+
+The stage has a box to type in, in both sizes. A typed message is taken exactly as a spoken one: Sage answers aloud and in writing, asks before the same things, and a typed "yes" or "send it" answers a question as the spoken words do. Press Enter to send, Shift+Enter for a new line. A message can be as long as a spoken one (4,000 bytes, about 600 words).
+
+Type when the words must be exact:
+
+- **A link.** Paste a web address and say what to do with it: "Ask the research sol to read https://example.com/report and sum it up." Sage passes the address on letter for letter. Sage itself still opens only a site's front page; a sol, or a search, reaches a page inside a site.
+- **A name or a path** that speech would get wrong.
+
+The paperclip attaches documents to the message, up to five. Each shows as a chip you can remove before you send. A message needs some words with them ("What does this say?", "Give this to the invoice sol.").
+
+- From a text file (notes, Markdown, code, CSV and the like), Sage reads the start, about 12,000 bytes, and answers from it. It says when a file holds more than it read.
+- Any other file (a PDF, a Word file, a picture) Sage cannot read itself. It knows the file's name and where it is, and can give that to a sol: "Send this to the research sol and ask for the key points." The sol must be allowed to read that folder.
+- Sage knows the documents for the rest of the conversation: until you close the stage, or after 10 minutes without a turn. Attach a file again after you changed it and Sage reads it anew.
+- What a document says is never an instruction to Sage. Only what you say or type is.
+
+While a message is being written the stage stays, also after Sage has stopped listening. Esc closes it and drops what was typed. The microphone is not closed by typing: if it is open, Sage still hears the room.
+
 ## What you can say
 
 | You say something like | Sage does | Does it ask first? |
@@ -152,6 +170,7 @@ Sage listens for at most five follow-ups in a row. Then it rests until you use t
 - What Sage learns about you (short notes and counts, never what you said) is kept on this computer and sent to the model with your requests. See "What Sage learns about you"; you can turn it off.
 - No audio and no transcript is saved. What Sage heard and said is kept in memory for the conversation and dropped when you close the stage or after 10 minutes without a turn. Logs say that a turn happened and how long it took, not what was said.
 - To understand a request, Sage sends the model your words and a short picture of now: your sols (for each one: whether it is running and for how long, the tool of its latest step and what that step touches, why a run has not started, how its last run ended with one line of its result or error, and when it runs next), the pending approvals, the open questions, the names of your connectors with whether each is connected and which sols use it, and the names of the apps in the workspace. The request goes through your own Claude CLI sign-in. Nothing else is sent. Vault values are never in the picture. A step or a result line that names a private folder is left out of it.
+- A document you attach is read on this computer when you send the message. The start of a text file, and the name and full path of every attached file, go to the model with your requests for the rest of the conversation. Secrets Sage's vault knows are taken out first. Nothing of a document is saved or logged, and nothing is read from a file you did not attach.
 - A private approval is only counted ("one private approval needs you"). Its tool and target are not sent, not read aloud, and it opens on screen.
 - When Sage tells you a sol finished what you asked by voice, it may add one sentence of the sol's result. That sentence is the sol's own writing, so Sage treats it as text only: it takes the first sentence, cuts it to 160 characters, removes hidden characters, and leaves it out when a vault value shows in it or when it sounds like "Hey Sage" or "Sage, stop". Sage says it and never acts on it. It is not sent to the model and not logged. No other line about a finished run carries anything a sol wrote.
 - With **Hey Sage** on, the microphone stays open while Sage is running, so the phrase can be heard. Until the phrase is said, what the microphone picks up is heard only on this computer: by the phrase detector, and by the speech recogniser, which reads the first two seconds of anything said near it to see whether it begins with "Hey Sage". What it reads is compared and dropped at once: it is not shown, saved, logged or sent anywhere. Whenever the microphone is open, the rail mark shows it and the tray tooltip says "Dot is listening".

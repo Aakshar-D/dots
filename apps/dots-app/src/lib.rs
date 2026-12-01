@@ -363,6 +363,7 @@ command_list![
     voice_close,
     voice_stop,
     voice_pick,
+    voice_say,
     voice_view,
     voice_preview,
     voice_devices,

@@ -511,6 +511,7 @@ describe("commands", () => {
     await commands.voiceClose();
     await commands.voiceStop();
     await commands.voicePick(1, 7);
+    await commands.voiceSay("see https://example.com", ["C:\\docs\\plan.md"]);
     const view = T.View.parse(fixture.View[1]);
     await commands.voiceView(view);
     await commands.voicePreview(3, 1.2);
@@ -525,6 +526,7 @@ describe("commands", () => {
       ["voice_close", undefined],
       ["voice_stop", undefined],
       ["voice_pick", { index: 1, seq: 7 }],
+      ["voice_say", { text: "see https://example.com", documents: ["C:\\docs\\plan.md"] }],
       ["voice_view", { view }],
       ["voice_preview", { voice: 3, speed: 1.2 }],
       ["voice_devices", undefined],

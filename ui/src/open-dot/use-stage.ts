@@ -26,6 +26,7 @@ export type StageCommands = {
   voiceClose: () => Promise<unknown>;
   voiceStop: () => Promise<unknown>;
   voicePick: (index: number, seq: number) => Promise<unknown>;
+  voiceSay: (text: string, documents: string[]) => Promise<unknown>;
 };
 
 /// Whether a click on the dots interrupts Dot (`voice_stop` acts only while it thinks or
@@ -50,8 +51,9 @@ export function useOpenDotBusy(): boolean {
 /// question or a card; after that it stays `LINGER_MS` (The Breath in `done` for the first
 /// `DONE_MS`, `justFinished`) and closes. `close()` tells the core (`voice_close`) and closes
 /// at once; the stage opens again once the core has gone idle and is busy again, or listens.
-/// With `stay` (the enlarged stage, where replies are read and copied) it does not close by
-/// itself: it stays until the person closes it.
+/// With `stay` (the enlarged stage, where replies are read and copied, or a message being
+/// typed) it does not close by itself: it stays until the person closes it, or until `stay`
+/// ends and the linger has passed again.
 export function useStage(
   act: StageCommands = commands,
   stay = false,

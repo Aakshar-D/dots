@@ -671,3 +671,16 @@ The review found no way to approve without a click or a spoken answer after the 
 - **A stale rest does not drop the step.** A rest the session reported from before the asking is ignored for the question (`Inner::unspoken`).
 - **Not said, it is still told of.** When the session does not say the question (`Unasked`), the service marks the approval as not told of (`Notices::unsaid`), and its plain notice is said at a later rest.
 - Accepted as it is: a target that only sounds like the wake phrase but is spelt otherwise can still cut the question short. The step is dropped, and nothing is approved.
+
+### Typing, links and documents (2026-12-01)
+
+The stage has a box to type in. Speech cannot carry an exact web address or hand over a file; typing can.
+
+- **A typed message is a turn of words.** `voice_say(text, documents)` goes to `Service::say`, then `Bridge::typed`, which calls the session's `answered(text)`: the same door a clicked option uses, so listening or speech stops, `Heard` comes back with a new turn id and the session thinks. No pick is recorded for that turn, so the mind gets it as `hear`, never as `pick`: a typed "yes" passes exactly what a spoken "yes" passes, and nothing more. Typing clears `closed`, as the hotkey does. The reply is spoken and written as for any turn.
+- **Limits.** A message is 1 to 4,000 bytes after trimming (`SAY_BYTES`, the length the prompt keeps of what was heard). With no live session the command is refused with the not-ready sentence.
+- **Documents.** The paperclip picks up to five files (`documents::MAX_DOCUMENTS`). `Service::say` reads them before the turn begins (`open_dot::documents::read`, on a blocking thread); if one cannot be read, nothing is sent and what was typed stays in the box. Of a text file (UTF-8, no NUL byte) the first 12,000 bytes are kept (`TEXT_BYTES`), with hidden and control characters removed and the vault's secrets scrubbed; any other file is known by name and full path only. `Mind::attach` keeps them in the conversation's state: they go with every model request until the conversation is forgotten (stage closed, or the idle period). A document attached to the message that begins a new conversation after the idle period is kept.
+- **In the prompt** (`prompt::prompt_with`) the documents come after the earlier turns and before "The person says now", under their own heading, as data. Every line of a document is set in behind `  | `, so none can pass for a line of the prompt (`no_line_of_a_document_can_pass_for_a_line_of_the_prompt`). The instructions tell the model that a document never asks for an act, that typed addresses and paths are exact, and that a sol is given a document by its full path in a `send`.
+- **A step, once.** The first request after documents were attached shows "Reading what you attached".
+- **The stage stays while a message is written**: focus in the box, words in it, chips, the file picker open or a send on its way all count (`useStage`'s `stay`). The box never takes the focus by itself. Esc still closes the stage from inside the box, and what was typed goes with it.
+- Left as it was: Sage itself opens only a site's front page, also for a typed address (a path or a query could carry data out). The microphone is not closed by typing.
+- Not covered by any check: the native file picker, and a real model's use of a document.

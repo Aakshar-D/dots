@@ -1,6 +1,7 @@
 import { cn } from "cn";
-import { Check, Copy, LoaderCircle, Maximize2, Minimize2 } from "lucide-react";
-import { useEffect, useRef, useState, useSyncExternalStore } from "react";
+import { open as pickFiles } from "@tauri-apps/plugin-dialog";
+import { ArrowUp, Check, Copy, LoaderCircle, Maximize2, Minimize2, Paperclip, X } from "lucide-react";
+import { useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
 import { toast } from "sonner";
 
 import { commands } from "@/api/commands";
@@ -354,9 +355,161 @@ function Options(props: {
   );
 }
 
+/// Most documents one message carries, as the core takes them.
+export const MAX_DOCUMENTS = 5;
+
+/// The name a path ends in.
+function nameOf(path: string): string {
+  return path.split(/[\\/]/).filter(Boolean).pop() ?? path;
+}
+
+/// The box to type in: a message goes to Sage exactly as a spoken one does, so a link can be
+/// pasted and a name spelled out. The paperclip attaches documents to the message; each
+/// shows as a chip until it is sent. Enter sends, Shift+Enter starts a new line. `onBusy`
+/// hears whether a message is being written, so the stage stays while one is.
+function TypeBox(props: { act: StageCommands; large: boolean; onBusy: (busy: boolean) => void }) {
+  const { act, large, onBusy } = props;
+  const [text, setText] = useState("");
+  const [documents, setDocuments] = useState<string[]>([]);
+  const [focused, setFocused] = useState(false);
+  const [picking, setPicking] = useState(false);
+  const [sending, setSending] = useState(false);
+  const hasText = text.trim() !== "";
+  const busy = focused || picking || sending || hasText || documents.length > 0;
+  useEffect(() => {
+    onBusy(busy);
+  }, [busy, onBusy]);
+  useEffect(() => () => onBusy(false), [onBusy]);
+  // The box is gone with the stage: nothing is set on it after that.
+  const here = useRef(true);
+  useEffect(() => {
+    here.current = true;
+    return () => {
+      here.current = false;
+    };
+  }, []);
+
+  // The box grows with what is typed, up to its tallest, and only then scrolls.
+  const box = useRef<HTMLTextAreaElement>(null);
+  useLayoutEffect(() => {
+    const el = box.current;
+    if (!el) return;
+    el.style.height = "auto";
+    if (el.scrollHeight > 0) el.style.height = `${el.scrollHeight}px`;
+  }, [text, large]);
+
+  const attach = async () => {
+    setPicking(true);
+    try {
+      const picked = await pickFiles({ multiple: true, directory: false, title: "Attach documents" });
+      if (picked === null || !here.current) return;
+      const paths = Array.isArray(picked) ? picked : [picked];
+      setDocuments((had) => {
+        const all = [...had, ...paths.filter((path) => !had.includes(path))];
+        if (all.length > MAX_DOCUMENTS) toast.error(`Attach at most ${MAX_DOCUMENTS} documents at a time.`);
+        return all.slice(0, MAX_DOCUMENTS);
+      });
+    } catch (e) {
+      notifyError(e);
+    } finally {
+      if (here.current) setPicking(false);
+    }
+  };
+
+  const send = () => {
+    const message = text.trim();
+    if (message === "" || sending) return;
+    setSending(true);
+    act
+      .voiceSay(message, documents)
+      .then(() => {
+        if (!here.current) return;
+        setText("");
+        setDocuments([]);
+      })
+      // What was typed stays, so it can be sent again.
+      .catch(notifyError)
+      .finally(() => {
+        if (here.current) setSending(false);
+      });
+  };
+
+  return (
+    <div data-type-box="" className="flex w-full shrink-0 flex-col gap-1.5">
+      {documents.length > 0 && (
+        <ul aria-label="Attached documents" className="flex flex-wrap gap-1.5">
+          {documents.map((path) => (
+            <li
+              key={path}
+              className="inline-flex max-w-full min-w-0 items-center gap-1.5 rounded-lg border bg-card py-0.5 pr-1 pl-2 text-xs text-card-foreground"
+            >
+              <Paperclip aria-hidden className="size-3 shrink-0 text-muted-foreground" />
+              <span className="min-w-0 truncate" title={path}>
+                {nameOf(path)}
+              </span>
+              <button
+                type="button"
+                aria-label={`Remove ${nameOf(path)}`}
+                title={`Remove ${nameOf(path)}`}
+                onClick={() => setDocuments((had) => had.filter((p) => p !== path))}
+                className="inline-flex shrink-0 items-center rounded p-0.5 text-muted-foreground hover:bg-muted hover:text-foreground focus-visible:outline-2 focus-visible:outline-ring"
+              >
+                <X aria-hidden className="size-3" />
+              </button>
+            </li>
+          ))}
+        </ul>
+      )}
+      {/* The box draws the focus ring for the text inside it, which has none of its own. */}
+      <div className="flex w-full items-end gap-1 rounded-lg border bg-background px-1.5 py-1 focus-within:outline-2 focus-within:outline-offset-1 focus-within:outline-ring">
+        <button
+          type="button"
+          aria-label="Attach documents"
+          title="Attach documents"
+          disabled={picking || documents.length >= MAX_DOCUMENTS}
+          onClick={() => void attach()}
+          className="inline-flex shrink-0 items-center rounded-md p-1.5 text-muted-foreground hover:bg-muted hover:text-foreground focus-visible:outline-2 focus-visible:outline-ring disabled:pointer-events-none disabled:opacity-50"
+        >
+          <Paperclip aria-hidden className="size-4" />
+        </button>
+        <label htmlFor="open-sage-message" className="sr-only">
+          Message to Sage
+        </label>
+        <textarea
+          id="open-sage-message"
+          ref={box}
+          rows={large ? 2 : 1}
+          maxLength={4000}
+          value={text}
+          placeholder="Type to Sage, or paste a link"
+          onChange={(e) => setText(e.target.value)}
+          onFocus={() => setFocused(true)}
+          onBlur={() => setFocused(false)}
+          onKeyDown={(e) => {
+            if (e.key !== "Enter" || e.shiftKey || e.nativeEvent.isComposing) return;
+            e.preventDefault();
+            send();
+          }}
+          className="max-h-32 min-h-7 min-w-0 flex-1 resize-none self-center overflow-y-auto bg-transparent px-1 py-1 text-sm text-foreground outline-none placeholder:text-muted-foreground"
+        />
+        <button
+          type="button"
+          aria-label="Send to Sage"
+          title={hasText || documents.length === 0 ? "Send" : "Type a message to send with it"}
+          disabled={!hasText || sending}
+          onClick={send}
+          className="inline-flex shrink-0 items-center rounded-md bg-primary p-1.5 text-primary-foreground hover:bg-primary/90 focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring disabled:pointer-events-none disabled:opacity-40"
+        >
+          <ArrowUp aria-hidden className="size-4" />
+        </button>
+      </div>
+    </div>
+  );
+}
+
 /// The stage: what a person sees while talking to Dot. It floats above whatever screen shows,
-/// at the bottom in the middle, with The Breath, the live words, the question, its options and
-/// a card. Once closed it fades away for `LEAVE_MS`, out of reach of the keyboard, the mouse
+/// at the bottom in the middle, with The Breath, the live words, the question, its options,
+/// a card and the box to type in. Once closed it fades away for `LEAVE_MS`, out of reach of the keyboard, the mouse
 /// and a screen reader, and then renders nothing, so The Breath inside it stops with it.
 export function OpenDotStage({ act = commands }: { act?: StageCommands } = {}) {
   // Enlarged, the stage fills the window and shows the whole conversation to read and copy.
@@ -365,7 +518,9 @@ export function OpenDotStage({ act = commands }: { act?: StageCommands } = {}) {
     keepLarge(!large);
     setLarge(!large);
   };
-  const stage = useStage(act, large);
+  // A message being typed (or documents being picked for it) keeps the stage up too.
+  const [typing, setTyping] = useState(false);
+  const stage = useStage(act, large || typing);
   // Whether the panel is drawn: while open, and for `LEAVE_MS` after. Adjusted while
   // rendering, so it never misses a frame between open and leaving.
   const [drawn, setDrawn] = useState(stage.open);
@@ -396,6 +551,7 @@ export function OpenDotStage({ act = commands }: { act?: StageCommands } = {}) {
       leaving={leaving}
       large={large}
       resize={resize}
+      onTyping={setTyping}
     />
   );
 }
@@ -407,8 +563,9 @@ function Panel(props: {
   leaving: boolean;
   large: boolean;
   resize: () => void;
+  onTyping: (typing: boolean) => void;
 }) {
-  const { act, close, justFinished, leaving, large, resize } = props;
+  const { act, close, justFinished, leaving, large, resize, onTyping } = props;
   const spoken = useVoiceLive((live) => live.talk.some((line) => line.who !== "step"));
   const step = useVoiceLive((live) => live.step);
   const state = useVoiceLive((live) => live.state);
@@ -454,8 +611,8 @@ function Panel(props: {
       if (now.leaving || elsewhere) return;
       if (e.defaultPrevented || e.ctrlKey || e.metaKey || e.altKey || e.isComposing) return;
       // On purpose before the typing check: `Esc` closes the stage even when focus is in a
-      // text field (the search box or a composer). Nothing on the stage is typed into, and a
-      // field's own `Esc` (a menu, a dialog) is caught above.
+      // text field (the search box, a composer or the stage's own box). A field's own `Esc`
+      // (a menu, a dialog) is caught above.
       if (e.key === "Escape") {
         e.preventDefault();
         now.close();
@@ -545,6 +702,7 @@ function Panel(props: {
             <Card card={card} />
           </div>
         )}
+        <TypeBox act={act} large={large} onBusy={onTyping} />
         <div className="flex w-full shrink-0 items-center gap-3 border-t pt-2.5">
           {line !== null ? (
             <p
