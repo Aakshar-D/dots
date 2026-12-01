@@ -13,6 +13,7 @@ pub mod checkins;
 pub mod checkpoint;
 pub mod claude_agents;
 pub mod claude_usage;
+pub mod code_files;
 pub mod connectors;
 pub mod context;
 pub mod context_rules;

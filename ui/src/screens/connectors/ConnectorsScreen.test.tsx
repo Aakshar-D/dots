@@ -28,6 +28,7 @@ describe("the Connectors screen", () => {
       .getAllByRole("link")
       .map((l) => l.getAttribute("aria-label"));
     expect(labels).toEqual([
+      "Code",
       "Home",
       "Inbox",
       "Intents",

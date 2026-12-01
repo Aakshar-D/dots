@@ -16,6 +16,7 @@ use dots_core::checkpoint::{
 };
 use dots_core::claude_agents::{AgentImport, AgentSourceKind, ImportFailure, ScannedAgent};
 use dots_core::claude_usage::{ClaudeBlock, ClaudeProject, ClaudeScan, ClaudeTotals, ClaudeUsage};
+use dots_core::code_files::{CodeEntry, CodeFile, CodeListing, CodeSaved};
 use dots_core::context::Document;
 use dots_core::engine::EngineEvent;
 use dots_core::events::RuntimeEvent;
@@ -1714,6 +1715,32 @@ pub fn samples() -> Value {
     });
     // Past the `json!` macro's recursion limit, so added here.
     samples["ScheduleSkip"] = to(schedule_skip());
+    samples["CodeListing"] = to(CodeListing {
+        entries: vec![
+            CodeEntry {
+                name: "src".into(),
+                dir: true,
+                size: 0,
+            },
+            CodeEntry {
+                name: "README.md".into(),
+                dir: false,
+                size: 1204,
+            },
+        ],
+        truncated: false,
+    });
+    samples["CodeFile"] = to(vec![
+        CodeFile::Text {
+            text: "# Notes\n".into(),
+            stamp: "1760011200000000000-8".into(),
+        },
+        CodeFile::Binary { size: 20480 },
+        CodeFile::TooLarge { size: 5_000_000 },
+    ]);
+    samples["CodeSaved"] = to(CodeSaved {
+        stamp: "1760011260000000000-9".into(),
+    });
     samples["RunChanges"] = to(run_changes());
     samples["RunChangesNone"] = to(None::<RunChanges>);
     samples["RunChangesUnavailable"] = to(RunChanges {

@@ -2912,6 +2912,30 @@ export const WorktreeDiff = z.strictObject({
   exists: z.boolean(),
 });
 
+// The Code screen: one folder of a sol's folder, folders first.
+export const CodeEntry = z.strictObject({
+  name: z.string(),
+  dir: z.boolean(),
+  // Bytes; 0 for a folder.
+  size: z.number().int(),
+});
+export const CodeListing = z.strictObject({
+  entries: z.array(CodeEntry),
+  // The folder holds more than the screen lists.
+  truncated: z.boolean(),
+});
+// A file as the Code screen opens it. `stamp` goes back with a save, so a file changed on disk
+// since is not overwritten unseen.
+export const CodeFile = z.discriminatedUnion("state", [
+  z.strictObject({ state: z.literal("text"), text: z.string(), stamp: z.string() }),
+  z.strictObject({ state: z.literal("binary"), size: z.number().int() }),
+  z.strictObject({ state: z.literal("too_large"), size: z.number().int() }),
+]);
+export const CodeSaved = z.strictObject({ stamp: z.string() });
+export type CodeEntry = z.infer<typeof CodeEntry>;
+export type CodeListing = z.infer<typeof CodeListing>;
+export type CodeFile = z.infer<typeof CodeFile>;
+
 // What a folder run changed in its folder, from its checkpoint (undo spec section 3).
 export const ChangesState = z.enum(["recording", "recorded", "unavailable"]);
 export const ChangedFile = z.strictObject({
