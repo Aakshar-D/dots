@@ -566,24 +566,41 @@ pub async fn create_dot(
 }
 
 /// The Claude Code agents on this PC (user, project and plugin folders), each with the dot it
-/// would become.
+/// would become; with the agents and sol files of the folders and files the person picked.
 #[tauri::command]
-pub async fn scan_claude_agents(state: State<'_, AppState>) -> Res<Vec<ScannedAgent>> {
-    Ok(state.rt()?.scan_claude_agents().await?)
+pub async fn scan_claude_agents(
+    state: State<'_, AppState>,
+    picked: Option<Vec<String>>,
+) -> Res<Vec<ScannedAgent>> {
+    Ok(state
+        .rt()?
+        .scan_claude_agents(picked.unwrap_or_default())
+        .await?)
 }
 
 /// Makes a dot of each agent file in `paths`, which a fresh scan must find; in the account
 /// `org_id` (`None` for Personal) and its workspace `workspace_id` (`None` for the default one).
+/// `picked` are the folders and files the person picked, as the scan was given them.
 #[tauri::command]
 pub async fn import_claude_agents(
     state: State<'_, AppState>,
     paths: Vec<String>,
+    picked: Option<Vec<String>>,
     org_id: Option<String>,
     workspace_id: Option<String>,
 ) -> Res<AgentImport> {
     Ok(state
         .rt()?
-        .import_claude_agents(paths, org_id, workspace_id)
+        .import_claude_agents(paths, picked.unwrap_or_default(), org_id, workspace_id)
+        .await?)
+}
+
+/// Writes the sol to the file `path`, which the person picked.
+#[tauri::command]
+pub async fn export_dot(state: State<'_, AppState>, id: String, path: String) -> Res<()> {
+    Ok(state
+        .rt()?
+        .export_dot(&id, std::path::Path::new(&path))
         .await?)
 }
 

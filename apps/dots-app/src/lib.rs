@@ -97,6 +97,7 @@ command_list![
     create_dot,
     scan_claude_agents,
     import_claude_agents,
+    export_dot,
     setup_ask,
     setup_cancel,
     setup_apply,
