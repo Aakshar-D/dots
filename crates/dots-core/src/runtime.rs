@@ -13,6 +13,7 @@ use crate::accounts::{Permission, Role};
 use crate::approvals::{ApprovalHub, DecideEffect};
 use crate::checkins::CheckIns;
 use crate::checkpoint::{ChangesPreview, Checkpoints, RunChanges, UndoOutcome};
+use crate::code_files::{CodeFile, CodeListing, CodeSaved};
 use crate::dot_admin::{DotAdmin, DotAdminParts};
 use crate::engine::claude::args::resolve_claude;
 use crate::engine::claude::{cli_version, ClaudeEngine};
@@ -1660,6 +1661,45 @@ impl Runtime {
             )));
         }
         Ok(path)
+    }
+
+    /// The sol's folder, for the Code screen. The folder is the sol's own record; the screen
+    /// only ever sends a path inside it.
+    async fn code_root(&self, dot_id: &str) -> Result<PathBuf> {
+        let dot = self.store.get_dot(dot_id).await?;
+        Ok(PathBuf::from(dot.spec.workdir.trim()))
+    }
+
+    /// One folder of the sol's folder, for the Code screen's tree (`code_files::list`).
+    pub async fn code_list(&self, dot_id: &str, dir: &str) -> Result<CodeListing> {
+        let (root, dir) = (self.code_root(dot_id).await?, dir.to_string());
+        tokio::task::spawn_blocking(move || crate::code_files::list(&root, &dir))
+            .await
+            .map_err(|e| Error::Other(format!("listing the folder failed: {e}")))?
+    }
+
+    /// One file of the sol's folder as text (`code_files::read`).
+    pub async fn code_read(&self, dot_id: &str, path: &str) -> Result<CodeFile> {
+        let (root, path) = (self.code_root(dot_id).await?, path.to_string());
+        tokio::task::spawn_blocking(move || crate::code_files::read(&root, &path))
+            .await
+            .map_err(|e| Error::Other(format!("reading the file failed: {e}")))?
+    }
+
+    /// Saves one file of the sol's folder (`code_files::write`).
+    pub async fn code_write(
+        &self,
+        dot_id: &str,
+        path: &str,
+        text: String,
+        stamp: Option<String>,
+    ) -> Result<CodeSaved> {
+        let (root, path) = (self.code_root(dot_id).await?, path.to_string());
+        tokio::task::spawn_blocking(move || {
+            crate::code_files::write(&root, &path, &text, stamp.as_deref())
+        })
+        .await
+        .map_err(|e| Error::Other(format!("saving the file failed: {e}")))?
     }
 
     /// The Files panel's rows for the topics `roots` of the dot (attachments spec section 4.5):

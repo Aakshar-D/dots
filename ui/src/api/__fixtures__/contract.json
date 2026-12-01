@@ -1009,6 +1009,39 @@
     "kind": "conflict",
     "message": "run 01J0RUN is already succeeded"
   },
+  "CodeFile": [
+    {
+      "stamp": "1760011200000000000-8",
+      "state": "text",
+      "text": "# Notes\n"
+    },
+    {
+      "size": 20480,
+      "state": "binary"
+    },
+    {
+      "size": 5000000,
+      "state": "too_large"
+    }
+  ],
+  "CodeListing": {
+    "entries": [
+      {
+        "dir": true,
+        "name": "src",
+        "size": 0
+      },
+      {
+        "dir": false,
+        "name": "README.md",
+        "size": 1204
+      }
+    ],
+    "truncated": false
+  },
+  "CodeSaved": {
+    "stamp": "1760011260000000000-9"
+  },
   "Commands": [
     "startup_error",
     "status",
@@ -1142,6 +1175,9 @@
     "discard_worktree",
     "run_changes",
     "run_changes_preview",
+    "code_list",
+    "code_read",
+    "code_write",
     "undo_run",
     "redo_run",
     "mark_reviewed",

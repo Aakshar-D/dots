@@ -97,6 +97,9 @@ export const keys = {
   dots: ["dots"] as const,
   dot: (id: string) => ["dot", id] as const,
   run: (id: string) => ["run", id] as const,
+  /// The Code screen: one folder of a sol's folder, and one of its files.
+  codeDir: (dotId: string, dir: string) => ["code", dotId, "dir", dir] as const,
+  codeFile: (dotId: string, path: string) => ["code", dotId, "file", path] as const,
   /// The status of a dot's grants, under the dot's key: a change to the dot marks it stale, and
   /// so does an org event (lib/runtime-events.ts).
   dotVariables: (id: string) => ["dot", id, "variables"] as const,

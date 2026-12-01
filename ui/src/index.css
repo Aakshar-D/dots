@@ -360,3 +360,46 @@ html.dark {
 .dot-avatar-mark-line {
   stroke: var(--avatar-ink);
 }
+/* The Code screen's editor (screens/code/CodeEditor.tsx): the colours of the code itself, from
+   the theme's own colours, so each keeps its measured contrast in light and dark. */
+.cm-editor .tok-keyword,
+.cm-editor .tok-operatorKeyword,
+.cm-editor .tok-typeName,
+.cm-editor .tok-namespace,
+.cm-editor .tok-macroName {
+  color: var(--primary);
+}
+.cm-editor .tok-string,
+.cm-editor .tok-string2,
+.cm-editor .tok-number,
+.cm-editor .tok-bool,
+.cm-editor .tok-atom,
+.cm-editor .tok-literal {
+  color: var(--needs);
+}
+.cm-editor .tok-comment,
+.cm-editor .tok-meta {
+  color: var(--muted-foreground);
+  font-style: italic;
+}
+.cm-editor .tok-className,
+.cm-editor .tok-heading,
+.cm-editor .tok-strong,
+.cm-editor .tok-definition {
+  font-weight: 600;
+}
+.cm-editor .tok-emphasis {
+  font-style: italic;
+}
+.cm-editor .tok-link,
+.cm-editor .tok-url {
+  color: var(--primary);
+  text-decoration: underline;
+}
+.cm-editor .tok-invalid,
+.cm-editor .tok-deleted {
+  color: var(--destructive);
+}
+.cm-editor .tok-inserted {
+  color: var(--success);
+}

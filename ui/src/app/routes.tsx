@@ -22,6 +22,8 @@ import { UsageScreen } from "@/screens/UsageScreen";
 
 // The Graph screen and its graph library load when it is first opened.
 const GraphScreen = lazy(() => import("@/screens/graph/GraphScreen"));
+// The Code screen and its editor load when it is first opened.
+const CodeScreen = lazy(() => import("@/screens/code/CodeScreen"));
 // The Open Dot demo page, for development only: in a production build this is `null` and the
 // page is not bundled at all.
 const OpenDotDemo = import.meta.env.DEV ? lazy(() => import("@/open-dot/Demo")) : null;
@@ -77,6 +79,14 @@ const app: RouteObject[] = [
       { path: "settings/:tab", element: <SettingsScreen /> },
       { path: "usage", element: <UsageScreen /> },
       { path: "releases", element: <ReleasesScreen /> },
+      ...["code", "code/:dotId"].map((path) => ({
+        path,
+        element: (
+          <Suspense fallback={<p className="p-6 text-sm text-muted-foreground">Loading…</p>}>
+            <CodeScreen />
+          </Suspense>
+        ),
+      })),
       {
         path: "graph/:dotId",
         element: (

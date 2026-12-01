@@ -1,6 +1,7 @@
 import { useQuery } from "@tanstack/react-query";
 import { cn } from "cn";
 import {
+  CodeXml,
   Gauge,
   House,
   Inbox as InboxIcon,
@@ -103,6 +104,20 @@ export function Layout() {
           >
             <Search className="size-5" aria-hidden />
           </button>
+          {/* The Code screen: a sol's folder, its files and an editor. */}
+          <NavLink
+            to="/code"
+            aria-label="Code"
+            title="Code"
+            className={({ isActive }) =>
+              cn(
+                "flex size-9 items-center justify-center rounded-lg text-muted-foreground hover:bg-sidebar-accent hover:text-foreground",
+                isActive && "bg-sidebar-accent text-primary hover:text-primary",
+              )
+            }
+          >
+            <CodeXml className="size-5" aria-hidden />
+          </NavLink>
         </div>
         <div
           data-rail="links"

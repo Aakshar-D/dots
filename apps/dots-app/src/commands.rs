@@ -26,6 +26,7 @@ use dots_core::apps::AppCall;
 use dots_core::browser::BrowserStatus;
 use dots_core::checkpoint::{ChangesPreview, RunChanges, UndoOutcome};
 use dots_core::claude_agents::{AgentImport, ScannedAgent};
+use dots_core::code_files::{CodeFile, CodeListing, CodeSaved};
 use dots_core::connectors::{self, ConnectorEntry, RuntimeCheck};
 use dots_core::inbox::InboxKey;
 use dots_core::intents::{IntentFields, IntentsView};
@@ -1393,6 +1394,36 @@ pub async fn open_run_folder(
     app.opener()
         .open_path(path.to_string_lossy(), None::<&str>)
         .map_err(|e| CmdError::internal(format!("could not open {}: {e}", path.display())))
+}
+
+/// One folder of a sol's folder, for the Code screen's tree. `dir` is relative to the sol's
+/// folder ("" is the folder itself); the folder comes from the sol's record, never the UI.
+#[tauri::command]
+pub async fn code_list(
+    state: State<'_, AppState>,
+    dot_id: String,
+    dir: String,
+) -> Res<CodeListing> {
+    Ok(state.rt()?.code_list(&dot_id, &dir).await?)
+}
+
+/// One file of a sol's folder as text, or why the Code screen does not open it.
+#[tauri::command]
+pub async fn code_read(state: State<'_, AppState>, dot_id: String, path: String) -> Res<CodeFile> {
+    Ok(state.rt()?.code_read(&dot_id, &path).await?)
+}
+
+/// Saves one file of a sol's folder. `stamp` is what the read (or the last save) answered: a
+/// file changed on disk since answers `conflict` and is left as it is; null overwrites.
+#[tauri::command]
+pub async fn code_write(
+    state: State<'_, AppState>,
+    dot_id: String,
+    path: String,
+    text: String,
+    stamp: Option<String>,
+) -> Res<CodeSaved> {
+    Ok(state.rt()?.code_write(&dot_id, &path, text, stamp).await?)
 }
 
 /// Every connector with its state (connectors spec §6). No value, token or grant is in it.

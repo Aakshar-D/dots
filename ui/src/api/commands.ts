@@ -380,6 +380,16 @@ export const commands = {
   dismissScheduleAttention: (dotId: string) =>
     call(nothing, "dismiss_schedule_attention", { dotId }),
 
+  /// One folder of a sol's folder (the Code screen's tree). `dir` is relative to the sol's
+  /// folder; "" is the folder itself.
+  codeList: (dotId: string, dir: string) => call(T.CodeListing, "code_list", { dotId, dir }),
+  /// One file of a sol's folder as text, or why the Code screen does not open it.
+  codeRead: (dotId: string, path: string) => call(T.CodeFile, "code_read", { dotId, path }),
+  /// Saves a file of a sol's folder. `stamp` is the read's (or the last save's): a file changed
+  /// on disk since rejects with kind `conflict`; null overwrites it.
+  codeWrite: (dotId: string, path: string, text: string, stamp: string | null) =>
+    call(T.CodeSaved, "code_write", { dotId, path, text, stamp }),
+
   worktreeDiff: (runId: string) => call(T.WorktreeDiff, "worktree_diff", { runId }),
   discardWorktree: (runId: string) => call(T.Run, "discard_worktree", { runId }),
   markReviewed: (runId: string) => call(T.Run, "mark_reviewed", { runId }),

@@ -16,6 +16,7 @@ describe("the Teams screen", () => {
       .getAllByRole("link")
       .map((link) => link.getAttribute("aria-label"));
     expect(labels).toEqual([
+      "Code",
       "Home",
       "Inbox",
       "Intents",
