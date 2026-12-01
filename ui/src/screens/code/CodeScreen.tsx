@@ -3,7 +3,7 @@
 // are relative to the sol's folder; the core refuses any that leads out of it.
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { cn } from "cn";
-import { FileCode, RefreshCw, Save, X } from "lucide-react";
+import { FileCode, RefreshCw, Save, SquareTerminal, X } from "lucide-react";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { Navigate, useBlocker, useNavigate, useParams } from "react-router";
 
@@ -31,6 +31,7 @@ import { CodeEditor, type EditorHandle } from "./CodeEditor";
 import { DiffEditor, type DiffLayout } from "./DiffEditor";
 import { FileTree } from "./FileTree";
 import { languageLabel, languageOf } from "./languages";
+import { TerminalPanel } from "./TerminalPanel";
 
 /// A path's last part.
 function baseName(path: string): string {
@@ -49,6 +50,18 @@ export default function CodeScreen() {
   // How many open files have changes that are not saved; leaving the screen asks first.
   const [unsaved, setUnsaved] = useState(0);
   const blocker = useBlocker(unsaved > 0);
+  // The terminal under the editor. Closing it ends its shell.
+  const [terminal, setTerminal] = useState(false);
+  // Ctrl+` (Cmd+` on a Mac) opens and closes it, as in other editors.
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== "`" || !(e.ctrlKey || e.metaKey) || e.altKey) return;
+      e.preventDefault();
+      setTerminal((open) => !open);
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, []);
 
   if (dots.isPending) return <p className="p-6 text-muted-foreground">Loading…</p>;
   if (dots.isError) {
@@ -91,12 +104,28 @@ export default function CodeScreen() {
             >
               <RefreshCw aria-hidden />
             </Button>
+            <Button
+              variant={terminal ? "secondary" : "ghost"}
+              size="icon-sm"
+              aria-label="Terminal"
+              aria-pressed={terminal}
+              title="Terminal (Ctrl+`)"
+              onClick={() => setTerminal((open) => !open)}
+            >
+              <SquareTerminal aria-hidden />
+            </Button>
           </>
         )}
       </header>
       {dot ? (
         // A sol's tabs are its own: another sol starts with none.
-        <Workbench key={dot.id} dot={dot} onUnsaved={setUnsaved} />
+        <Workbench
+          key={dot.id}
+          dot={dot}
+          onUnsaved={setUnsaved}
+          terminal={terminal}
+          onCloseTerminal={() => setTerminal(false)}
+        />
       ) : (
         <div className="p-6">
           <EmptyState icon={FileCode}>
@@ -137,7 +166,14 @@ const tabName = (tab: Tab) => (tab.run ? `${baseName(tab.path)} (changes)` : bas
 /// What stopped a save: the file changed on disk (`conflict`), or anything else.
 type Trouble = { id: string; conflict: boolean; message: string };
 
-function Workbench({ dot, onUnsaved }: { dot: Dot; onUnsaved: (count: number) => void }) {
+function Workbench(props: {
+  dot: Dot;
+  onUnsaved: (count: number) => void;
+  /// Whether the terminal is shown under the editor.
+  terminal: boolean;
+  onCloseTerminal: () => void;
+}) {
+  const { dot, onUnsaved } = props;
   const [tabs, setTabs] = useState<Tab[]>([]);
   const [active, setActive] = useState<string | null>(null);
   /// The left pane: the folder's files, or the changes of the runs that wait for review.
@@ -426,6 +462,7 @@ function Workbench({ dot, onUnsaved }: { dot: Dot; onUnsaved: (count: number) =>
             </Button>
           </footer>
         )}
+        {props.terminal && <TerminalPanel dotId={dot.id} onClose={props.onCloseTerminal} />}
       </section>
       <AlertDialog open={closing !== null} onOpenChange={(o) => !o && setClosing(null)}>
         <AlertDialogContent>

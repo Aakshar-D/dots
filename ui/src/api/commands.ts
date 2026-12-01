@@ -395,6 +395,16 @@ export const commands = {
   runFileSides: (runId: string, path: string) =>
     call(T.FileSides, "run_file_sides", { runId, path }),
 
+  /// Opens a terminal in the folder of a sol and answers its id; what it prints comes as
+  /// `terminal` events. The first one in a folder is asked about in a native dialog: a no
+  /// rejects with kind `cancelled`.
+  terminalOpen: (dotId: string, cols: number, rows: number) =>
+    call(z.string(), "terminal_open", { dotId, cols, rows }),
+  terminalWrite: (id: string, data: string) => call(nothing, "terminal_write", { id, data }),
+  terminalResize: (id: string, cols: number, rows: number) =>
+    call(nothing, "terminal_resize", { id, cols, rows }),
+  terminalClose: (id: string) => call(nothing, "terminal_close", { id }),
+
   worktreeDiff: (runId: string) => call(T.WorktreeDiff, "worktree_diff", { runId }),
   discardWorktree: (runId: string) => call(T.Run, "discard_worktree", { runId }),
   markReviewed: (runId: string) => call(T.Run, "mark_reviewed", { runId }),

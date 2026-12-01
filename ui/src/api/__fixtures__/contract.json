@@ -1179,6 +1179,10 @@
     "code_read",
     "code_write",
     "run_file_sides",
+    "terminal_open",
+    "terminal_write",
+    "terminal_resize",
+    "terminal_close",
     "undo_run",
     "redo_run",
     "mark_reviewed",
@@ -15324,6 +15328,23 @@
     "org_id": null,
     "workspace_id": "default"
   },
+  "TerminalEvent": [
+    {
+      "data": "PS C:/work/app> ",
+      "id": "01J0TERM",
+      "kind": "output"
+    },
+    {
+      "code": 0,
+      "id": "01J0TERM",
+      "kind": "exit"
+    },
+    {
+      "code": null,
+      "id": "01J0TERM",
+      "kind": "exit"
+    }
+  ],
   "ThreadContext": [
     {
       "asks_fresh": true,

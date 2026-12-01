@@ -68,6 +68,16 @@ vi.mock("./CodeEditor", () => ({
   },
 }));
 
+// The terminal draws with xterm (its own test covers it); here it is only shown or not.
+vi.mock("./TerminalPanel", () => ({
+  TerminalPanel: (props: { dotId: string; onClose: () => void }) => (
+    <section aria-label="Terminal">
+      terminal of {props.dotId}
+      <button onClick={props.onClose}>Close terminal</button>
+    </section>
+  ),
+}));
+
 const dot: Dot = { ...sample.dot, id: "d1", name: "nightly-tests", workdir: "C:/work/app" };
 const other: Dot = { ...sample.dot, id: "d2", name: "writer", workdir: "C:/work/blog" };
 
@@ -343,6 +353,23 @@ describe("the Code screen", () => {
     expect(await screen.findByText("C:/work/blog")).toBeVisible();
     expect(screen.queryByRole("tablist")).toBeNull();
     expect(backend.callsTo("code_list").at(-1)).toEqual({ dotId: "d2", dir: "" });
+  });
+
+  it("shows the terminal under the editor from its button and from Ctrl+`", async () => {
+    const { user } = await open();
+    const toggle = screen.getByRole("button", { name: "Terminal" });
+    expect(toggle).toHaveAttribute("aria-pressed", "false");
+    expect(screen.queryByRole("region", { name: "Terminal" })).toBeNull();
+    await user.click(toggle);
+    expect(screen.getByRole("region", { name: "Terminal" })).toHaveTextContent("terminal of d1");
+    expect(toggle).toHaveAttribute("aria-pressed", "true");
+    // Its own close button closes it too.
+    await user.click(screen.getByRole("button", { name: "Close terminal" }));
+    expect(screen.queryByRole("region", { name: "Terminal" })).toBeNull();
+    await user.keyboard("{Control>}`{/Control}");
+    expect(screen.getByRole("region", { name: "Terminal" })).toBeVisible();
+    await user.keyboard("{Control>}`{/Control}");
+    expect(screen.queryByRole("region", { name: "Terminal" })).toBeNull();
   });
 
   it("lists the folder again on Refresh", async () => {

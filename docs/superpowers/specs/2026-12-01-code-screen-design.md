@@ -92,6 +92,15 @@ makes no new file (slice 4 adds that), refuses a read-only file, and refuses tex
 - The editor's colours are the theme's own variables, so it follows light and dark.
 - Each language's code is fetched when a file of that language is first opened.
 
+### 4.3 Not in slice 1
+
+- The tree does not follow changes on disk by itself; **Refresh files** lists again. An open
+  tab is not re-read; the stamp stops a blind overwrite.
+- No new file, rename or delete. No search across files. No terminal.
+- Only UTF-8 text.
+- The editor itself is not covered by the screen's tests (jsdom has no layout); it has a
+  small test of its own, and was looked at in a browser.
+
 ## 5. Slice 2: changes
 
 The left pane has two views: **Files** and **Changes**. Changes lists the sol's runs that wait
@@ -132,11 +141,54 @@ worktree run, `run_changes_preview` for a folder run.
   own screen.
 - Tool approvals that wait in the Inbox are not shown here.
 
-### 4.3 Not in slice 1
+## 6. Slice 3: terminal
 
-- The tree does not follow changes on disk by itself; **Refresh files** lists again. An open
-  tab is not re-read; the stamp stops a blind overwrite.
-- No new file, rename or delete. No search across files. No terminal.
-- Only UTF-8 text.
-- The editor itself is not covered by the screen's tests (jsdom has no layout); it has a
-  small test of its own, and was looked at in a browser.
+A terminal under the editor, in the folder of the sol: the **Terminal** button at the top of
+the screen, or Ctrl+` (Cmd+` on a Mac). It is drawn by xterm.js; the shell runs on a pseudo
+terminal in the app (`apps/dots-app/src/terminal.rs`, the `portable-pty` crate: ConPTY on
+Windows, a pty on a Mac).
+
+### 6.1 Commands and event
+
+| Command | Takes | Answers |
+|---|---|---|
+| `terminal_open` | `dot_id`, `cols`, `rows` | the id of the terminal |
+| `terminal_write` | `id`, `data` | nothing |
+| `terminal_resize` | `id`, `cols`, `rows` | nothing |
+| `terminal_close` | `id` | nothing |
+
+The `terminal` event carries a `TerminalEvent`: `output` (text the shell printed, escape
+sequences and all) or `exit` (the shell ended, with its exit code when it has one).
+
+The shell is Windows PowerShell on Windows and the login shell of the person elsewhere. The
+webview chooses neither the program nor the folder.
+
+### 6.2 Safety
+
+A terminal runs what is typed into it, as the person. It is the one place where the webview
+can make this PC run a command of its own choosing. So:
+
+- The first terminal in a folder since the app started is opened only after a yes in a native
+  dialog that names the folder, like every other program the app starts for the webview
+  (`confirm.rs`). A no answers `cancelled` and starts nothing.
+- After that yes, writes to an open terminal are not asked about: asking per key would make a
+  terminal useless. What this leaves open is said here on purpose: while a terminal is open,
+  code running in the main window could type into it.
+- Only the main window may call the commands (the app capability file); an app made by a sol
+  runs in a frame of another origin and cannot.
+- At most 4 terminals at once; a write takes at most 256 kB.
+
+### 6.3 The screen
+
+- The panel is 224 px high under the editor and holds one terminal. Closing the panel ends
+  its shell; so does leaving the screen or picking another sol.
+- When the shell ends the panel says so, with its exit code when that is not 0, and **New
+  terminal** starts another.
+- The terminal follows the light and dark themes, also when the theme changes while it is
+  open, and tells the shell its size when the panel is resized.
+
+### 6.4 Not in slice 3
+
+- One terminal at a time on the screen, of a fixed height; no tabs of terminals, no split.
+- The shell cannot be chosen. No link from a path a command printed to the file.
+- A terminal does not outlive the Code screen.

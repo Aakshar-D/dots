@@ -15,6 +15,7 @@ pub mod phone;
 pub mod publishing;
 pub mod startup;
 pub mod state;
+pub mod terminal;
 pub mod tray;
 pub mod update;
 pub mod update_record;
@@ -182,6 +183,10 @@ command_list![
     code_read,
     code_write,
     run_file_sides,
+    terminal_open,
+    terminal_write,
+    terminal_resize,
+    terminal_close,
     undo_run,
     redo_run,
     mark_reviewed,
@@ -528,7 +533,9 @@ pub fn run() {
         startup::log_panics(log_dir);
     }
     // The dot the webview reports as open (needs-you spec section 5), for `viewing::apply`.
-    let mut builder = tauri::Builder::default().manage(viewing::Reported::default());
+    let mut builder = tauri::Builder::default()
+        .manage(viewing::Reported::default())
+        .manage(terminal::Terminals::default());
     // Must be registered first: a second launch only focuses the running app. An instance
     // with its own data folder does not take part (`startup::single_instance`).
     if startup::single_instance(std::env::var_os(startup::DATA_DIR_ENV)) {
