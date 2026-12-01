@@ -11,8 +11,8 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::kit::{
-    agent_files, agent_files_within, agent_model, agent_policy, dot_name, foreign_model,
-    read_agent, AgentFile, NO_FRONTMATTER,
+    agent_files, agent_files_within, agent_model, agent_policy, device_name, dot_name,
+    foreign_model, read_agent, AgentFile, NO_FRONTMATTER,
 };
 use crate::library::LibraryKind;
 use crate::model::{Dot, DotSpec, WorkspaceMode};
@@ -36,6 +36,9 @@ pub const AGENT_FOLDERS: &[&str] = &[
 /// The most places one scan reads for the person, and the most files it lists of one place.
 pub const MAX_PICKED_PLACES: usize = 20;
 pub const MAX_PICKED_FILES: usize = 200;
+
+/// The most markdown files of one place a scan opens to see which are agent files.
+const MAX_PICKED_READ: usize = 4 * MAX_PICKED_FILES;
 
 /// Where an agent file was found.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -218,6 +221,10 @@ fn picked_entry(
         match read_sol_file(path) {
             Ok(mut spec) => {
                 listed.warnings = fit(&mut spec, library);
+                // A name Windows keeps for a device would give a folder that cannot be used.
+                if device_name(&spec.name) {
+                    spec.name.push_str("-sol");
+                }
                 listed.name = spec.name.clone();
                 listed.model = Some(spec.model.clone());
                 sol = Some(spec);
@@ -273,29 +280,30 @@ fn sol_files(dir: &Path) -> Vec<PathBuf> {
 /// of each app's agents folder under it (`AGENT_FOLDERS`), or, when it has none of those, the
 /// markdown files in it and one folder down (it is an agents folder itself); and the sol files
 /// in it. A markdown file with no frontmatter is no agent file and is left out of a folder,
-/// which may hold a README. At most `MAX_PICKED_FILES`.
+/// which may hold a README. At most `MAX_PICKED_FILES`, sol files first, and at most
+/// `MAX_PICKED_READ` markdown files are opened to tell: a huge folder is never read through.
 fn picked_files(place: &Path) -> Vec<PathBuf> {
     if !place.is_dir() {
         return vec![place.to_path_buf()];
     }
-    let mut out: Vec<PathBuf> = AGENT_FOLDERS
-        .iter()
-        .flat_map(|sub| {
-            let dir = sub
-                .split('/')
-                .fold(place.to_path_buf(), |p, part| p.join(part));
-            let mut files = agent_files(&dir);
-            files.extend(sol_files(&dir));
-            files
-        })
-        .collect();
-    if out.is_empty() {
-        out = agent_files_within(place, 1);
+    let mut sols = sol_files(place);
+    let mut agents: Vec<PathBuf> = Vec::new();
+    for sub in AGENT_FOLDERS {
+        let dir = sub
+            .split('/')
+            .fold(place.to_path_buf(), |p, part| p.join(part));
+        let room = MAX_PICKED_READ.saturating_sub(agents.len());
+        agents.extend(agent_files_within(&dir, usize::MAX, room));
+        sols.extend(sol_files(&dir));
     }
-    out.retain(|path| is_sol_file(path) || read_agent(path) != Err(NO_FRONTMATTER.to_string()));
-    out.extend(sol_files(place));
-    out.truncate(MAX_PICKED_FILES);
-    out
+    if agents.is_empty() {
+        agents = agent_files_within(place, 1, MAX_PICKED_READ);
+    }
+    agents.retain(|path| read_agent(path) != Err(NO_FRONTMATTER.to_string()));
+    sols.truncate(MAX_PICKED_FILES);
+    agents.truncate(MAX_PICKED_FILES - sols.len());
+    agents.extend(sols);
+    agents
 }
 
 /// Every agent file of `sources`, user first, then projects, then plugins. A file found twice
@@ -349,8 +357,10 @@ pub fn free_name(name: &str, taken: &mut BTreeSet<String>) -> String {
     let mut n = 2;
     while taken.contains(&pick.to_lowercase()) {
         let suffix = format!("-{n}");
+        // A sol file's name may hold spaces: none is left before the number.
         let keep = name.len().min(64 - suffix.len());
-        pick = format!("{}{suffix}", name[..keep].trim_end_matches('-'));
+        let cut = name.get(..keep).unwrap_or(name);
+        pick = format!("{}{suffix}", cut.trim_end_matches(['-', ' ']));
         n += 1;
     }
     taken.insert(pick.to_lowercase());

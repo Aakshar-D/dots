@@ -118,23 +118,27 @@ pub fn read_agent(path: &Path) -> Result<AgentFile, String> {
 
 /// The `.md` files under `dir` and its folders, sorted. A missing folder gives none.
 pub fn agent_files(dir: &Path) -> Vec<PathBuf> {
-    agent_files_within(dir, MAX_DEPTH)
+    agent_files_within(dir, MAX_DEPTH, usize::MAX)
 }
 
-/// The `.md` files of `dir` and of its folders down to `levels` below it, sorted.
-pub fn agent_files_within(dir: &Path, levels: usize) -> Vec<PathBuf> {
-    fn walk(dir: &Path, depth: usize, levels: usize, out: &mut Vec<PathBuf>) {
+/// The `.md` files of `dir` and of its folders down to `levels` below it, sorted; the walk
+/// stops once it has `most` of them, so a huge folder is never read through.
+pub fn agent_files_within(dir: &Path, levels: usize, most: usize) -> Vec<PathBuf> {
+    fn walk(dir: &Path, depth: usize, levels: usize, most: usize, out: &mut Vec<PathBuf>) {
         let Ok(entries) = fs::read_dir(dir) else {
             return;
         };
         for entry in entries.flatten() {
+            if out.len() >= most {
+                return;
+            }
             let Ok(kind) = entry.file_type() else {
                 continue;
             };
             let path = entry.path();
             if kind.is_dir() {
                 if depth < levels {
-                    walk(&path, depth + 1, levels, out);
+                    walk(&path, depth + 1, levels, most, out);
                 }
             } else if kind.is_file()
                 && path
@@ -146,7 +150,7 @@ pub fn agent_files_within(dir: &Path, levels: usize) -> Vec<PathBuf> {
         }
     }
     let mut out = Vec::new();
-    walk(dir, 0, levels.min(MAX_DEPTH), &mut out);
+    walk(dir, 0, levels.min(MAX_DEPTH), most, &mut out);
     out.sort();
     out
 }
@@ -184,6 +188,12 @@ pub fn dot_name(raw: &str) -> String {
         return format!("{}-agent", out[..keep].trim_end_matches('-'));
     }
     out.to_string()
+}
+
+/// Whether a sol named `name` would get a folder Windows keeps for a device (`con`, `NUL`,
+/// `com1`): such a folder cannot be used.
+pub fn device_name(name: &str) -> bool {
+    is_reserved(&name.trim().to_ascii_lowercase())
 }
 
 /// A Windows device name: `con`, `prn`, `aux`, `nul`, `com1`-`com9`, `lpt1`-`lpt9`.

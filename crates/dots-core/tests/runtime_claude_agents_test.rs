@@ -548,11 +548,52 @@ async fn a_file_that_is_no_sol_file_says_so() {
     );
     // Any other JSON file of a folder is not looked at.
     write(&under(&folder, "package.json"), "{}");
+    // A name Windows keeps for a device would give a folder that cannot be used.
+    let device = under(&folder, "device.sage-sol.json");
+    let mut named = dots_core::sol_file::to_file(&spec("x"));
+    named["sol"]["name"] = json!("NUL");
+    write(&device, &named.to_string());
 
     let found = rt.scan_with(&[&folder]).await;
-    assert_eq!(found.len(), 3, "{found:#?}");
+    assert_eq!(found.len(), 4, "{found:#?}");
+    assert_eq!(find(&found, &device).name, "NUL-sol");
+    let done = rt
+        .rt
+        .import_claude_agents(places(&[&device]), places(&[&folder]), None, None)
+        .await
+        .unwrap();
+    assert_eq!(done.created[0].spec.name, "NUL-sol");
     let why = |path: &Path| find(&found, path).error.clone().unwrap();
     assert!(why(&empty).contains("not a Sage sol file"));
     assert!(why(&newer).contains("newer Sage"));
     assert!(why(&broken).contains("not a Sage sol file"));
+}
+
+#[tokio::test]
+async fn a_huge_picked_folder_is_not_read_through() {
+    let rt = start().await;
+    let folder = rt.dir.path().join("many");
+    for n in 0..900 {
+        // No frontmatter: each must be opened to be left out.
+        write(
+            &under(&folder, &format!("agents/note-{n:04}.md")),
+            "# A note\n",
+        );
+    }
+    for n in 0..230 {
+        write(
+            &under(&folder, &format!(".claude/agents/a-{n:03}.md")),
+            &agent(&format!("a-{n:03}"), "", "One."),
+        );
+    }
+    let saved = under(&folder, "kept.sage-sol.json");
+    write(
+        &saved,
+        &dots_core::sol_file::to_file(&spec("kept")).to_string(),
+    );
+
+    let found = rt.scan_with(&[&folder]).await;
+    // At most 200 of one place, and a sol file is never the one pushed out.
+    assert_eq!(found.len(), 200);
+    assert!(find(&found, &saved).error.is_none());
 }
