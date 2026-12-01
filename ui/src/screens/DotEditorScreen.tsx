@@ -1,4 +1,5 @@
 import { hashKey, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { save } from "@tauri-apps/plugin-dialog";
 import { Play } from "lucide-react";
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { useNavigate, useParams, useSearchParams } from "react-router";
@@ -291,6 +292,23 @@ function ExistingDot({ dotId }: { dotId: string }) {
     onSuccess: (run) => void navigate(`/runs/${run.id}`),
     onError: notifyError,
   });
+  // The sol as a file (import agents spec section 9), to keep or to import into Sage elsewhere.
+  const saveAsFile = useMutation({
+    mutationFn: async (name: string) => {
+      const picked = await save({
+        title: `Save ${name} as a file`,
+        defaultPath: `${name}.sage-sol.json`,
+        filters: [{ name: "Sage sol", extensions: ["json"] }],
+      });
+      if (typeof picked !== "string") return null;
+      await commands.exportDot(dotId, picked);
+      return picked;
+    },
+    onSuccess: (file) => {
+      if (file) toast.success(`Saved to ${file}`);
+    },
+    onError: notifyError,
+  });
   const remove = useMutation({
     mutationFn: () => commands.deleteDot(dotId),
     onSuccess: () => {
@@ -335,6 +353,14 @@ function ExistingDot({ dotId }: { dotId: string }) {
       }}
       actions={
         <>
+          <Button
+            size="sm"
+            variant="ghost"
+            disabled={saveAsFile.isPending}
+            onClick={() => saveAsFile.mutate(dot.data.name)}
+          >
+            Save as a file
+          </Button>
           <ConfirmButton
             title={`Delete ${dot.data.name}?`}
             description={

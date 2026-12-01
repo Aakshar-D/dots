@@ -10,6 +10,7 @@ const agent = (name: string, over: Partial<ScannedAgent> = {}): ScannedAgent => 
   source: "user",
   plugin: null,
   project: null,
+  format: "agent",
   path: `C:/Users/u/.claude/agents/${name}.md`,
   name,
   description: `The ${name} agent`,
@@ -42,8 +43,8 @@ const broken = agent("empty", { error: "it has no instructions", description: nu
 async function open(agents: ScannedAgent[]) {
   backend.on("scan_claude_agents", () => agents);
   const view = renderApp("/home");
-  await view.user.click(await screen.findByRole("button", { name: "Import from Claude Code" }));
-  const dialog = await screen.findByRole("dialog", { name: "Import from Claude Code" });
+  await view.user.click(await screen.findByRole("button", { name: "Import agents" }));
+  const dialog = await screen.findByRole("dialog", { name: "Import agents" });
   await within(dialog).findByRole("group", { name: "Your agents" });
   return { ...view, dialog: within(dialog) };
 }
@@ -83,7 +84,12 @@ describe("importing Claude Code agents", () => {
     await user.click(dialog.getByRole("button", { name: "Import 2 agents" }));
     await waitFor(() =>
       expect(backend.callsTo("import_claude_agents")).toEqual([
-        { paths: [reviewer.path, pdf.path], orgId: "acme-eng", workspaceId: "platform" },
+        {
+          paths: [reviewer.path, pdf.path],
+          picked: [],
+          orgId: "acme-eng",
+          workspaceId: "platform",
+        },
       ]),
     );
     expect(await dialog.findByText("Made reviewer")).toBeVisible();
@@ -115,9 +121,80 @@ describe("importing Claude Code agents", () => {
   it("says when nothing was found", async () => {
     backend.on("scan_claude_agents", () => []);
     const view = renderApp("/home");
-    await view.user.click(await screen.findByRole("button", { name: "Import from Claude Code" }));
-    const dialog = within(await screen.findByRole("dialog", { name: "Import from Claude Code" }));
+    await view.user.click(await screen.findByRole("button", { name: "Import agents" }));
+    const dialog = within(await screen.findByRole("dialog", { name: "Import agents" }));
     expect(await dialog.findByText(/No Claude Code agents were found/)).toBeVisible();
     expect(dialog.getByRole("button", { name: "Import 0 agents" })).toBeDisabled();
+  });
+
+  it("reads a folder and files the person adds, and imports from them", async () => {
+    const other = "C:/code/other";
+    const planner = agent("planner", {
+      source: "picked",
+      project: other,
+      path: `${other}/.cursor/agents/planner.md`,
+      model: "gpt-5",
+      warnings: ["gpt-5 is not a Claude model, so the sol starts on the default one."],
+    });
+    const file = "C:/saved/helper.sage-sol.json";
+    const helper = agent("helper", {
+      source: "picked",
+      project: file,
+      format: "sol",
+      path: file,
+      description: null,
+      model: "opus",
+      warnings: ["It starts switched off."],
+    });
+    const empty = "C:/code/empty";
+    backend.on("scan_claude_agents", (args) => {
+      const picked = args.picked as string[];
+      return [
+        reviewer,
+        ...(picked.includes(other) ? [planner] : []),
+        ...(picked.includes(file) ? [helper] : []),
+      ];
+    });
+    backend.on("import_claude_agents", () => ({
+      created: [{ ...sample.dot, id: "d-plan", name: "planner" }],
+      failed: [],
+    }));
+    const view = renderApp("/home");
+    await view.user.click(await screen.findByRole("button", { name: "Import agents" }));
+    const dialog = within(await screen.findByRole("dialog", { name: "Import agents" }));
+    await dialog.findByRole("group", { name: "Your agents" });
+
+    backend.on("dialog_open", () => other);
+    await view.user.click(dialog.getByRole("button", { name: "Add a folder" }));
+    const fromOther = within(await dialog.findByRole("group", { name: `From ${other}` }));
+    expect(fromOther.getByRole("checkbox", { name: "planner" })).toBeChecked();
+    expect(fromOther.getByText(/gpt-5 is not a Claude model/)).toBeVisible();
+
+    backend.on("dialog_open", () => [file]);
+    await view.user.click(dialog.getByRole("button", { name: "Add files" }));
+    const fromFile = within(await dialog.findByRole("group", { name: `From ${file}` }));
+    expect(fromFile.getByText("Model opus · A sol saved from Sage")).toBeVisible();
+    expect(fromFile.getByText("It starts switched off.")).toBeVisible();
+
+    // A place that gives nothing says so, and can be taken off again.
+    backend.on("dialog_open", () => empty);
+    await view.user.click(dialog.getByRole("button", { name: "Add a folder" }));
+    const added = within(dialog.getByRole("list", { name: "Added places" }));
+    expect(await added.findByText("No agents found here")).toBeVisible();
+    await view.user.click(added.getByRole("button", { name: `Remove ${empty}` }));
+    await waitFor(() => expect(added.queryByText(empty)).toBeNull());
+
+    await view.user.click(dialog.getByRole("checkbox", { name: "reviewer" }));
+    await view.user.click(dialog.getByRole("checkbox", { name: "helper" }));
+    await waitFor(() =>
+      expect(dialog.getByRole("button", { name: "Import 1 agent" })).toBeEnabled(),
+    );
+    await view.user.click(dialog.getByRole("button", { name: "Import 1 agent" }));
+    await waitFor(() =>
+      expect(backend.callsTo("import_claude_agents")).toEqual([
+        { paths: [planner.path], picked: [other, file], orgId: null, workspaceId: "default" },
+      ]),
+    );
+    expect(await dialog.findByText("Made planner")).toBeVisible();
   });
 });

@@ -581,6 +581,29 @@ describe("the sol editor, stored sol", () => {
     });
   });
 
+  it("saves the sol as a file where the person picks", async () => {
+    stored();
+    backend.on("dialog_save", () => "C:/out/sol.sage-sol.json");
+    backend.on("export_dot", () => null);
+    const { user } = renderApp(path);
+    await user.click(await screen.findByRole("button", { name: "Save as a file" }));
+    await waitFor(() =>
+      expect(backend.callsTo("export_dot")).toEqual([
+        { id: dot.id, path: "C:/out/sol.sage-sol.json" },
+      ]),
+    );
+    expect(backend.callsTo("dialog_save")[0]).toMatchObject({
+      defaultPath: `${dot.name}.sage-sol.json`,
+    });
+    expect(await screen.findByText("Saved to C:/out/sol.sage-sol.json")).toBeVisible();
+
+    // Closing the Save dialog writes nothing.
+    backend.on("dialog_save", () => null);
+    await user.click(screen.getByRole("button", { name: "Save as a file" }));
+    await waitFor(() => expect(backend.callsTo("dialog_save")).toHaveLength(2));
+    expect(backend.callsTo("export_dot")).toHaveLength(1);
+  });
+
   it("deletes the sol only after a confirmation", async () => {
     stored();
     backend.on("delete_dot", () => null);

@@ -2228,14 +2228,27 @@ impl Runtime {
 
     /// The folders an agent scan reads: the home folder's agents, the workdir of each dot in the
     /// account and workspace in view (`scope`), and each installed Claude Code plugin (import
-    /// agents spec section 3).
+    /// agents spec section 3); and the places the person picked (`picked`, section 9), with
+    /// what the Library has (`library`) for the sol files among them.
     fn agent_sources(
         &self,
         dots: &[Dot],
         scope: &crate::accounts::CurrentScope,
+        picked: &[String],
+        library: Vec<(crate::library::LibraryKind, String)>,
     ) -> crate::claude_agents::AgentSources {
+        let picked: Vec<PathBuf> = picked
+            .iter()
+            .map(|place| place.trim())
+            .filter(|place| !place.is_empty())
+            .map(PathBuf::from)
+            .collect();
         let Some(home) = &self.claude_home else {
-            return Default::default();
+            return crate::claude_agents::AgentSources {
+                picked,
+                library,
+                ..Default::default()
+            };
         };
         let mut projects: Vec<(PathBuf, crate::model::WorkspaceMode)> = Vec::new();
         let in_view = |dot: &&Dot| {
@@ -2263,14 +2276,28 @@ impl Runtime {
             user: Some(home.join(".claude").join("agents")),
             projects,
             plugins,
+            picked,
+            library,
         }
     }
 
-    async fn agent_scan(&self) -> Result<(Vec<crate::claude_agents::Found>, Vec<String>)> {
+    async fn agent_scan(
+        &self,
+        picked: &[String],
+    ) -> Result<(Vec<crate::claude_agents::Found>, Vec<String>)> {
         let dots = self.store.list_dots().await?;
         let names: Vec<String> = dots.iter().map(|d| d.spec.name.clone()).collect();
         let scope = self.current_scope().await?;
-        let sources = self.agent_sources(&dots, &scope);
+        // A plugin's own MCP server is not one a sol names (`check_uses`).
+        let library = self
+            .store
+            .list_library_items()
+            .await?
+            .into_iter()
+            .filter(|item| item.owner_id.is_none())
+            .map(|item| (item.kind(), item.name))
+            .collect();
+        let sources = self.agent_sources(&dots, &scope, picked, library);
         let found =
             tokio::task::spawn_blocking(move || crate::claude_agents::scan(&sources, &names))
                 .await
@@ -2278,10 +2305,14 @@ impl Runtime {
         Ok((found, dots.into_iter().map(|d| d.spec.name).collect()))
     }
 
-    /// The Claude Code agents on this PC, each with the dot it would become.
-    pub async fn scan_claude_agents(&self) -> Result<Vec<crate::claude_agents::ScannedAgent>> {
+    /// The Claude Code agents on this PC, and the agents and sol files of the folders and
+    /// files the person picked (`picked`), each with the dot it would become.
+    pub async fn scan_claude_agents(
+        &self,
+        picked: Vec<String>,
+    ) -> Result<Vec<crate::claude_agents::ScannedAgent>> {
         Ok(self
-            .agent_scan()
+            .agent_scan(&picked)
             .await?
             .0
             .into_iter()
@@ -2296,13 +2327,16 @@ impl Runtime {
     /// and read the dots' names when they start, so two never pick the same name; a dot made
     /// meanwhile under that name (the store refuses a second) moves the import on to the next
     /// number. An agent that is not a project's gets a new folder as a dot made without one.
+    /// `picked` are the places the person picked, as the scan was given them: a file of theirs
+    /// is found only with them. A sol file becomes the sol it holds, switched off.
     pub async fn import_claude_agents(
         &self,
         paths: Vec<String>,
+        picked: Vec<String>,
         org_id: Option<String>,
         workspace_id: Option<String>,
     ) -> Result<crate::claude_agents::AgentImport> {
-        use crate::claude_agents::{agent_spec, free_name, AgentImport, ImportFailure};
+        use crate::claude_agents::{agent_spec, free_name, spec_model, AgentImport, ImportFailure};
         let workspace = workspace_id
             .clone()
             .unwrap_or_else(|| crate::accounts::DEFAULT_WORKSPACE.into());
@@ -2310,7 +2344,7 @@ impl Runtime {
         self.require_in(org_id.as_deref(), &workspace, Permission::EditDots)
             .await?;
         let _one_at_a_time = self.import_lock.lock().await;
-        let (found, names) = self.agent_scan().await?;
+        let (found, names) = self.agent_scan(&picked).await?;
         let mut taken: std::collections::BTreeSet<String> =
             names.iter().map(|n| n.to_lowercase()).collect();
         let mut done = AgentImport {
@@ -2333,11 +2367,11 @@ impl Runtime {
                 ));
                 continue;
             };
-            let Some(agent) = &item.agent else {
+            if item.agent.is_none() && item.sol.is_none() {
                 let reason = item.listed.error.clone().unwrap_or_default();
                 done.failed.push(fail(reason));
                 continue;
-            };
+            }
             // A few names in turn, for a dot made under the picked one meanwhile.
             let mut outcome = Err(Error::Other("no name was free".into()));
             for _ in 0..5 {
@@ -2348,11 +2382,24 @@ impl Runtime {
                     Some((dir, mode)) => (dir.to_string_lossy().into_owned(), *mode),
                     None => (String::new(), crate::model::WorkspaceMode::Folder),
                 };
-                let mut spec = agent_spec(agent, &name, &workdir, mode);
-                // An agent that names no model starts with the default one.
-                if crate::kit::agent_model(agent.model.as_deref()).is_none() {
-                    spec.model = default_model.clone();
-                }
+                let spec = match (&item.sol, &item.agent) {
+                    // A sol file is the sol, in a folder of its own.
+                    (Some(sol), _) => {
+                        let mut spec = sol.clone();
+                        spec.name = name;
+                        spec
+                    }
+                    (None, Some(agent)) => {
+                        let source = item.listed.source;
+                        let mut spec = agent_spec(agent, source, &name, &workdir, mode);
+                        // An agent that names no model Sage runs starts with the default one.
+                        if spec_model(agent, source).is_none() {
+                            spec.model = default_model.clone();
+                        }
+                        spec
+                    }
+                    (None, None) => unreachable!("checked above"),
+                };
                 outcome = self
                     .create_dot(spec, org_id.clone(), workspace_id.clone())
                     .await;
@@ -2366,6 +2413,16 @@ impl Runtime {
             }
         }
         Ok(done)
+    }
+
+    /// Writes the sol `dot_id` to the file `path` (import agents spec section 9), to keep or
+    /// to bring into Sage elsewhere: its settings, without its folder, its variables or its
+    /// right to make sols (`sol_file::to_file`). A file of that path is replaced.
+    pub async fn export_dot(&self, dot_id: &str, path: &std::path::Path) -> Result<()> {
+        let dot = self.store.get_dot(dot_id).await?;
+        let file = crate::sol_file::to_file(&dot.spec);
+        tokio::fs::write(path, serde_json::to_string_pretty(&file)? + "\n").await?;
+        Ok(())
     }
 
     /// Refuses a workspace the account (`None` is Personal) doesn't have.

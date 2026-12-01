@@ -175,14 +175,20 @@ export const commands = {
   createDot: (spec: DotSpec, orgId: string | null = null, workspaceId: string | null = null) =>
     call(T.Dot, "create_dot", { spec, orgId, workspaceId }),
   /// The Claude Code agents on this PC, each with the dot it would become.
-  scanClaudeAgents: () => call(T.ScannedAgent.array(), "scan_claude_agents"),
+  /// `picked`: the folders and files the person added, read with the usual places.
+  scanClaudeAgents: (picked: string[] = []) =>
+    call(T.ScannedAgent.array(), "scan_claude_agents", { picked }),
   /// Makes a dot of each agent file in `paths` (as a fresh scan finds them), in the account
   /// `orgId` (null for Personal) and its workspace `workspaceId` (null for the default one).
+  /// `picked` as the scan was given it: a file of an added place is found only with it.
   importClaudeAgents: (
     paths: string[],
+    picked: string[] = [],
     orgId: string | null = null,
     workspaceId: string | null = null,
-  ) => call(T.AgentImport, "import_claude_agents", { paths, orgId, workspaceId }),
+  ) => call(T.AgentImport, "import_claude_agents", { paths, picked, orgId, workspaceId }),
+  /// Writes the sol to the file `path`, to keep or to import into Sage elsewhere.
+  exportDot: (id: string, path: string) => call(nothing, "export_dot", { id, path }),
   /// Asks the setup agent for the setup view `id`: its questions, or a checked proposal. A newer
   /// request of the same id cancels the one before.
   setupAsk: (id: string, request: SetupRequest) =>

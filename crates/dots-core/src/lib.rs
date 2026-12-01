@@ -57,6 +57,7 @@ pub mod server;
 pub mod settings;
 pub mod setup;
 pub mod skill_creator;
+pub mod sol_file;
 pub mod spend;
 pub mod step_template;
 pub mod store;

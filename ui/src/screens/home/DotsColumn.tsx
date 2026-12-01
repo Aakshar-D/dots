@@ -180,7 +180,7 @@ export function DotsColumn({ rows, openId }: { rows: DotOverview[]; openId: stri
             {refusal}
           </span>
         )}
-        {/* Claude Code agents become dots in the same account, so the same refusal hides it. */}
+        {/* Imported agents become dots in the same account, so the same refusal hides it. */}
         {!refusal && (
           <Button
             type="button"
@@ -189,7 +189,7 @@ export function DotsColumn({ rows, openId }: { rows: DotOverview[]; openId: stri
             onClick={() => setImporting(true)}
           >
             <Download aria-hidden />
-            Import from Claude Code
+            Import agents
           </Button>
         )}
         {importing && <ImportAgentsDialog onClose={() => setImporting(false)} />}

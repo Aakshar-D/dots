@@ -55,15 +55,26 @@ describe("commands", () => {
   it("scans and imports Claude Code agents as the core names them", async () => {
     reply = async () => fixture.ScannedAgent;
     expect(await commands.scanClaudeAgents()).toEqual(fixture.ScannedAgent);
+    expect(await commands.scanClaudeAgents(["C:/other"])).toEqual(fixture.ScannedAgent);
     reply = async () => fixture.AgentImport;
-    expect(await commands.importClaudeAgents(["C:/a.md"], "acme", "platform")).toEqual(
-      fixture.AgentImport,
-    );
+    expect(
+      await commands.importClaudeAgents(["C:/a.md"], ["C:/other"], "acme", "platform"),
+    ).toEqual(fixture.AgentImport);
     await commands.importClaudeAgents(["C:/b.md"]);
+    reply = async () => null;
+    await commands.exportDot("d1", "C:/out/helper.sage-sol.json");
     expect(calls).toEqual([
-      ["scan_claude_agents", undefined],
-      ["import_claude_agents", { paths: ["C:/a.md"], orgId: "acme", workspaceId: "platform" }],
-      ["import_claude_agents", { paths: ["C:/b.md"], orgId: null, workspaceId: null }],
+      ["scan_claude_agents", { picked: [] }],
+      ["scan_claude_agents", { picked: ["C:/other"] }],
+      [
+        "import_claude_agents",
+        { paths: ["C:/a.md"], picked: ["C:/other"], orgId: "acme", workspaceId: "platform" },
+      ],
+      [
+        "import_claude_agents",
+        { paths: ["C:/b.md"], picked: [], orgId: null, workspaceId: null },
+      ],
+      ["export_dot", { id: "d1", path: "C:/out/helper.sage-sol.json" }],
     ]);
   });
 

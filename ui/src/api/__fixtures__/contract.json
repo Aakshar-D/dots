@@ -1060,6 +1060,7 @@
     "create_dot",
     "scan_claude_agents",
     "import_claude_agents",
+    "export_dot",
     "setup_ask",
     "setup_cancel",
     "setup_apply",
@@ -14213,6 +14214,7 @@
       "already_imported": false,
       "description": "The reviewer agent",
       "error": null,
+      "format": "agent",
       "model": "sonnet",
       "name": "reviewer",
       "path": "C:/Users/u/.claude/agents/reviewer.md",
@@ -14233,6 +14235,7 @@
       "already_imported": true,
       "description": "The tester agent",
       "error": null,
+      "format": "agent",
       "model": "sonnet",
       "name": "tester",
       "path": "C:/code/app/.claude/agents/tester.md",
@@ -14246,6 +14249,7 @@
       "already_imported": false,
       "description": null,
       "error": "it has no instructions",
+      "format": "agent",
       "model": null,
       "name": "pdf",
       "path": "C:/plugins/pdf-tools/agents/pdf.md",
@@ -14254,6 +14258,22 @@
       "source": "plugin",
       "tools": null,
       "warnings": []
+    },
+    {
+      "already_imported": false,
+      "description": null,
+      "error": null,
+      "format": "sol",
+      "model": "sonnet",
+      "name": "helper",
+      "path": "C:/code/other/helper.sage-sol.json",
+      "plugin": null,
+      "project": "C:/code/other",
+      "source": "picked",
+      "tools": null,
+      "warnings": [
+        "It starts switched off."
+      ]
     }
   ],
   "ScannedSkill": [

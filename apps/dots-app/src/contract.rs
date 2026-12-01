@@ -14,7 +14,9 @@ use dots_core::browser::BrowserStatus;
 use dots_core::checkpoint::{
     ChangedFile, ChangesPreview, ChangesState, FileAction, PlannedFile, RunChanges, UndoOutcome,
 };
-use dots_core::claude_agents::{AgentImport, AgentSourceKind, ImportFailure, ScannedAgent};
+use dots_core::claude_agents::{
+    AgentFormat, AgentImport, AgentSourceKind, ImportFailure, ScannedAgent,
+};
 use dots_core::claude_usage::{ClaudeBlock, ClaudeProject, ClaudeScan, ClaudeTotals, ClaudeUsage};
 use dots_core::context::Document;
 use dots_core::engine::EngineEvent;
@@ -3973,12 +3975,14 @@ fn edit_outcomes() -> Vec<EditOutcome> {
     ]
 }
 
-/// An agent of each source, one with warnings, one already a dot and one that can't be read.
+/// An agent of each source, one with warnings, one already a dot, one that can't be read and
+/// a sol file.
 fn scanned_agents() -> Vec<ScannedAgent> {
     let agent = |source, path: &str, name: &str| ScannedAgent {
         source,
         plugin: None,
         project: None,
+        format: AgentFormat::Agent,
         path: path.into(),
         name: name.into(),
         description: Some(format!("The {name} agent")),
@@ -4019,6 +4023,17 @@ fn scanned_agents() -> Vec<ScannedAgent> {
                 AgentSourceKind::Plugin,
                 "C:/plugins/pdf-tools/agents/pdf.md",
                 "pdf",
+            )
+        },
+        ScannedAgent {
+            project: Some("C:/code/other".into()),
+            format: AgentFormat::Sol,
+            description: None,
+            warnings: vec!["It starts switched off.".into()],
+            ..agent(
+                AgentSourceKind::Picked,
+                "C:/code/other/helper.sage-sol.json",
+                "helper",
             )
         },
     ]
