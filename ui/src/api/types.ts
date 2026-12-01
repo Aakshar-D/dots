@@ -2932,6 +2932,18 @@ export const CodeFile = z.discriminatedUnion("state", [
   z.strictObject({ state: z.literal("too_large"), size: z.number().int() }),
 ]);
 export const CodeSaved = z.strictObject({ stamp: z.string() });
+// One side of a file a run changed: its text, or why it is not shown. `absent`: no file on
+// this side (the run added the file, or deleted it).
+export const CodeSide = z.discriminatedUnion("state", [
+  z.strictObject({ state: z.literal("text"), text: z.string() }),
+  z.strictObject({ state: z.literal("absent") }),
+  z.strictObject({ state: z.literal("binary") }),
+  z.strictObject({ state: z.literal("too_large") }),
+]);
+// A file a run changed, as it was before the run and as the run left it.
+export const FileSides = z.strictObject({ before: CodeSide, after: CodeSide });
+export type CodeSide = z.infer<typeof CodeSide>;
+export type FileSides = z.infer<typeof FileSides>;
 export type CodeEntry = z.infer<typeof CodeEntry>;
 export type CodeListing = z.infer<typeof CodeListing>;
 export type CodeFile = z.infer<typeof CodeFile>;

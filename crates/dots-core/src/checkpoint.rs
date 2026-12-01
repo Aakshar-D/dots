@@ -31,6 +31,7 @@ use serde::{Deserialize, Serialize};
 use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 
+use crate::code_files::{CodeSide, FileSides};
 use crate::model::{FileStatus, WorktreeDiff};
 use crate::{Error, Result};
 
@@ -956,6 +957,29 @@ impl Checkpoints {
         })
     }
 
+    /// The file `path` of the run's changes as it was before the run and as the run left it,
+    /// for the Code screen. Both come from the run's snapshots, not from the disk, which may
+    /// have changed since.
+    pub async fn file_sides(&self, run_id: &str, path: &str) -> Result<FileSides> {
+        let (rec, _, _) = self.recorded(run_id)?;
+        let Some(change) = rec.changes.iter().find(|c| c.path == path) else {
+            return Err(Error::NotFound(format!(
+                "run {run_id} did not change {path}"
+            )));
+        };
+        if change.reason.as_deref() == Some(TOO_LARGE_REASON) {
+            return Ok(FileSides {
+                before: CodeSide::TooLarge,
+                after: CodeSide::TooLarge,
+            });
+        }
+        let repo = rec.repo();
+        Ok(FileSides {
+            before: blob_side(&repo, change.before.as_ref()).await?,
+            after: blob_side(&repo, change.after.as_ref()).await?,
+        })
+    }
+
     /// The runs in the same folder, started after `rec`'s run, whose changes share a path with
     /// it and that were not undone.
     fn later_runs(&self, rec: &Record) -> Vec<String> {
@@ -1518,6 +1542,23 @@ async fn changes_between(rec: &Record, before: &Snapshot, after: &Snapshot) -> R
 async fn tree_has(repo: &Repo, rec: &Record, commit: &str, rel: &str) -> bool {
     let spec = format!("{commit}:{}{rel}", rec.prefix);
     repo.ok(&["cat-file", "-e", &spec], &[], None).await.is_ok()
+}
+
+/// One side of a change as the Code screen shows it: the blob as text, or why not.
+async fn blob_side(repo: &Repo, side: Option<&Side>) -> Result<CodeSide> {
+    let Some(side) = side else {
+        return Ok(CodeSide::Absent);
+    };
+    // The size first: a large blob is named, not read.
+    let size = repo.ok(&["cat-file", "-s", &side.blob], &[], None).await?;
+    let size = String::from_utf8_lossy(&size).trim().parse::<u64>();
+    if size.unwrap_or(u64::MAX) > crate::code_files::MAX_FILE_BYTES {
+        return Ok(CodeSide::TooLarge);
+    }
+    let bytes = repo
+        .ok(&["cat-file", "blob", &side.blob], &[], None)
+        .await?;
+    Ok(CodeSide::of(bytes))
 }
 
 /// The run's diff, patches capped as a worktree's are.

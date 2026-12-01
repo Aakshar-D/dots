@@ -390,6 +390,11 @@ export const commands = {
   codeWrite: (dotId: string, path: string, text: string, stamp: string | null) =>
     call(T.CodeSaved, "code_write", { dotId, path, text, stamp }),
 
+  /// One file a run changed, before and after (the Code screen diff). `path` is one of the
+  /// paths the diff of the run lists.
+  runFileSides: (runId: string, path: string) =>
+    call(T.FileSides, "run_file_sides", { runId, path }),
+
   worktreeDiff: (runId: string) => call(T.WorktreeDiff, "worktree_diff", { runId }),
   discardWorktree: (runId: string) => call(T.Run, "discard_worktree", { runId }),
   markReviewed: (runId: string) => call(T.Run, "mark_reviewed", { runId }),

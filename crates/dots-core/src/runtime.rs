@@ -13,7 +13,7 @@ use crate::accounts::{Permission, Role};
 use crate::approvals::{ApprovalHub, DecideEffect};
 use crate::checkins::CheckIns;
 use crate::checkpoint::{ChangesPreview, Checkpoints, RunChanges, UndoOutcome};
-use crate::code_files::{CodeFile, CodeListing, CodeSaved};
+use crate::code_files::{CodeFile, CodeListing, CodeSaved, FileSides};
 use crate::dot_admin::{DotAdmin, DotAdminParts};
 use crate::engine::claude::args::resolve_claude;
 use crate::engine::claude::{cli_version, ClaudeEngine};
@@ -1570,6 +1570,24 @@ impl Runtime {
     pub async fn run_changes_preview(&self, run_id: &str) -> Result<ChangesPreview> {
         self.store.get_run(run_id).await?;
         self.checkpoints().preview(run_id).await
+    }
+
+    /// One file a run changed, before and after, for the Code screen: from the worktree of
+    /// the run and its base commit, or from the checkpoint of a folder run.
+    pub async fn run_file_sides(&self, run_id: &str, path: &str) -> Result<FileSides> {
+        let run = self.store.get_run(run_id).await?;
+        let Ok((_, prepared)) = self.review_worktree(&run) else {
+            return self.checkpoints().file_sides(run_id, path).await;
+        };
+        let Some(base) = &prepared.base_commit else {
+            return Err(Error::Invalid(format!("run {run_id} has no worktree")));
+        };
+        if !prepared.path.is_dir() {
+            return Err(Error::NotFound(
+                "the worktree of this run was removed".into(),
+            ));
+        }
+        crate::workspace::file_sides(&prepared.path, base, path).await
     }
 
     /// **Undo these changes** (undo spec section 4): puts the files the run changed back as

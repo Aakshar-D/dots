@@ -181,6 +181,7 @@ command_list![
     code_list,
     code_read,
     code_write,
+    run_file_sides,
     undo_run,
     redo_run,
     mark_reviewed,

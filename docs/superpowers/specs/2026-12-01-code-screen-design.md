@@ -92,6 +92,46 @@ makes no new file (slice 4 adds that), refuses a read-only file, and refuses tex
 - The editor's colours are the theme's own variables, so it follows light and dark.
 - Each language's code is fetched when a file of that language is first opened.
 
+## 5. Slice 2: changes
+
+The left pane has two views: **Files** and **Changes**. Changes lists the sol's runs that wait
+for review (the Inbox's `review_runs` of this sol), each with the files it changed. The button
+carries the count.
+
+### 5.1 Command
+
+`run_file_sides(run_id, path)` answers `FileSides`: the file `before` the run and `after` it.
+A side is `text`, `absent` (the run added the file, or deleted it), `binary` or `too_large`.
+
+- A worktree run: before is the file in the run's base commit (`git cat-file`), after is the
+  file in the worktree on disk. `path` is checked as in section 2 and may not lead out of the
+  worktree.
+- A folder run: both sides come from the run's checkpoint (the blobs of its two snapshots),
+  not from the disk, which may have changed since. Only a path the run changed has sides.
+
+The list of files comes from the commands the Inbox already uses: `worktree_diff` for a
+worktree run, `run_changes_preview` for a folder run.
+
+### 5.2 The screen
+
+- A changed file opens in a tab of its own, named `name (changes)`, beside any tab of the file
+  itself.
+- The diff is read only. Side by side: before on the left, after on the right. **One column**
+  shows both in one editor, the removed lines in place. A pane narrower than 640 px starts in
+  one column. Unchanged stretches are folded.
+- An added file has an empty left side, a deleted file an empty right side, and the strip
+  above the diff says which.
+- A file that is not text, or is over 2 MB, is named and no diff is drawn.
+- **Mark reviewed** and **Discard worktree** are the Inbox's own buttons, shown per run. A
+  reviewed run leaves the list. The run's title opens the run.
+
+### 5.3 Not in slice 2
+
+- A renamed file is compared under its new name, so it shows as all new.
+- A change cannot be taken or refused piece by piece; undo of a folder run stays on the run's
+  own screen.
+- Tool approvals that wait in the Inbox are not shown here.
+
 ### 4.3 Not in slice 1
 
 - The tree does not follow changes on disk by itself; **Refresh files** lists again. An open

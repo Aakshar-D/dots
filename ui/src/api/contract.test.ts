@@ -74,6 +74,7 @@ const schemas: Record<SampleName, { parse: (v: unknown) => unknown }> = {
   CodeListing: T.CodeListing,
   CodeFile: T.CodeFile.array(),
   CodeSaved: T.CodeSaved,
+  FileSides: T.FileSides.array(),
   RunChanges: T.RunChanges,
   RunChangesNone: T.RunChanges.nullable(),
   RunChangesUnavailable: T.RunChanges,

@@ -26,7 +26,7 @@ use dots_core::apps::AppCall;
 use dots_core::browser::BrowserStatus;
 use dots_core::checkpoint::{ChangesPreview, RunChanges, UndoOutcome};
 use dots_core::claude_agents::{AgentImport, ScannedAgent};
-use dots_core::code_files::{CodeFile, CodeListing, CodeSaved};
+use dots_core::code_files::{CodeFile, CodeListing, CodeSaved, FileSides};
 use dots_core::connectors::{self, ConnectorEntry, RuntimeCheck};
 use dots_core::inbox::InboxKey;
 use dots_core::intents::{IntentFields, IntentsView};
@@ -1424,6 +1424,17 @@ pub async fn code_write(
     stamp: Option<String>,
 ) -> Res<CodeSaved> {
     Ok(state.rt()?.code_write(&dot_id, &path, text, stamp).await?)
+}
+
+/// One file a run changed, as it was before the run and as the run left it, for the Code
+/// screen. `path` is one of the paths the run's diff lists.
+#[tauri::command]
+pub async fn run_file_sides(
+    state: State<'_, AppState>,
+    run_id: String,
+    path: String,
+) -> Res<FileSides> {
+    Ok(state.rt()?.run_file_sides(&run_id, &path).await?)
 }
 
 /// Every connector with its state (connectors spec §6). No value, token or grant is in it.
