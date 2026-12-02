@@ -65,7 +65,12 @@ pub fn read_sol_file(path: &Path) -> Result<DotSpec, String> {
         Some(_) => return Err("it was saved by a newer Sage".into()),
         None => return Err(NOT_ONE.into()),
     }
-    let sol = file.remove("sol").ok_or(NOT_ONE)?;
+    sol_from_value(file.remove("sol").ok_or(NOT_ONE)?)
+}
+
+/// The sol a file's `sol` value holds, as an import makes it (`read_sol_file`). An account's
+/// kit carries its sols the same way.
+pub fn sol_from_value(sol: Value) -> Result<DotSpec, String> {
     let spec: DotSpec = serde_json::from_value(sol).map_err(|_| NOT_ONE.to_string())?;
     let mut spec = portable(&spec);
     // What a file brings in runs by itself only once the person has looked.
