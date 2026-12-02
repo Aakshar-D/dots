@@ -51,20 +51,41 @@ pub struct KitSkill {
     pub files: BTreeMap<String, String>,
 }
 
-/// A plugin, by where its code is kept and the one commit of it the admin looked at.
+/// A plugin, by where a member's Sage gets it from. A kit never holds a plugin's files.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct KitPlugin {
     pub name: String,
     #[serde(default)]
     pub required: bool,
-    /// An `https` address of a git repository, with no sign-in in it.
-    pub source: String,
-    /// The commit, as 40 hex digits. A branch or a tag could move under the signature.
-    pub commit: String,
+    pub from: PluginFrom,
     /// The plugin has hooks. They run on a member's PC only after that member allows it.
     #[serde(default)]
     pub hooks: bool,
+}
+
+/// Where a plugin comes from.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum PluginFrom {
+    /// One commit of a git repository: what the admin looked at, and nothing later.
+    Repo {
+        /// An `https` address of a git repository, with no sign-in in it.
+        source: String,
+        /// The commit, as 40 hex digits. A branch or a tag could move under the signature.
+        commit: String,
+    },
+    /// A plugin of a Claude Code marketplace, by the marketplace's name. What a version holds
+    /// is the marketplace's to say, so this is not pinned as a commit is.
+    Marketplace {
+        marketplace: String,
+        /// The `https` address of the marketplace's repository, for a member who does not
+        /// have that marketplace yet.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        source: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        version: Option<String>,
+    },
 }
 
 /// How a member's Sage starts or reaches an app's MCP server. A value that differs from person
@@ -359,9 +380,21 @@ impl Kit {
             }
         }
         for plugin in &self.plugins {
+            let from = match &plugin.from {
+                PluginFrom::Repo { source, .. } => source.clone(),
+                PluginFrom::Marketplace {
+                    marketplace,
+                    source,
+                    version,
+                } => [Some(marketplace.clone()), source.clone(), version.clone()]
+                    .into_iter()
+                    .flatten()
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+            };
             pieces.push((
                 format!("plugin {}", plugin.name),
-                format!("{}\n{}", plugin.name, plugin.source),
+                format!("{}\n{from}", plugin.name),
             ));
         }
         for app in &self.apps {
@@ -545,12 +578,40 @@ fn check_skill(skill: &KitSkill) -> Result<(), KitError> {
 
 fn check_plugin(plugin: &KitPlugin) -> Result<(), KitError> {
     let place = format!("plugin {}", plugin.name);
-    check_address(&place, "source", &plugin.source)?;
-    let hex = |c: char| c.is_ascii_digit() || ('a'..='f').contains(&c);
-    if plugin.commit.len() != 40 || !plugin.commit.chars().all(hex) {
-        return Err(invalid(format!(
-            "{place}: its commit must be the 40 hex digits of one commit"
-        )));
+    match &plugin.from {
+        PluginFrom::Repo { source, commit } => {
+            check_address(&place, "source", source)?;
+            let hex = |c: char| c.is_ascii_digit() || ('a'..='f').contains(&c);
+            if commit.len() != 40 || !commit.chars().all(hex) {
+                return Err(invalid(format!(
+                    "{place}: its commit must be the 40 hex digits of one commit"
+                )));
+            }
+        }
+        PluginFrom::Marketplace {
+            marketplace,
+            source,
+            version,
+        } => {
+            check_name(LibraryKind::Plugin, marketplace)
+                .map_err(|e| invalid(format!("{place}: its marketplace: {e}")))?;
+            if let Some(source) = source {
+                check_address(&place, "marketplace's source", source)?;
+            }
+            if let Some(version) = version {
+                let ok = !version.is_empty()
+                    && version.len() <= 64
+                    && version
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '+'));
+                if !ok {
+                    return Err(invalid(format!(
+                        "{place}: its version is 1 to 64 characters of A-Z, a-z, 0-9, '.', \
+                         '_', '-' or '+'"
+                    )));
+                }
+            }
+        }
     }
     Ok(())
 }
@@ -885,6 +946,16 @@ pub fn verify_kit(
     admins: &[String],
     org_id: &str,
 ) -> Result<AcceptedKit, KitError> {
+    verify(signed, root_key, admins, Some(org_id))
+}
+
+/// `verify_kit`, for `org_id` or, with none, for the org the kit names itself.
+fn verify(
+    signed: &str,
+    root_key: &str,
+    admins: &[String],
+    org_id: Option<&str>,
+) -> Result<AcceptedKit, KitError> {
     let envelope: Envelope =
         serde_json::from_str(signed).map_err(|e| KitError::Envelope(plain_serde(&e)))?;
     if envelope.v != KIT_ENVELOPE_VERSION {
@@ -901,11 +972,114 @@ pub fn verify_kit(
     let signer = verify_with_any(&envelope.kit, &envelope.signature, &keys)
         .map_err(|()| KitError::Signature)?;
 
-    let kit = parse_kit(&envelope.kit, org_id)?;
+    let org_id = match org_id {
+        Some(org_id) => org_id.to_string(),
+        // Read only now that the signature holds: the org the signer made the kit for.
+        None => serde_json::from_str::<Value>(&envelope.kit)
+            .ok()
+            .and_then(|kit| kit.get("org_id")?.as_str().map(str::to_string))
+            .ok_or_else(|| invalid("the kit names no org"))?,
+    };
+    crate::vault::org::check_org_id(&org_id).map_err(|e| invalid(e.to_string()))?;
+    let kit = parse_kit(&envelope.kit, &org_id)?;
     Ok(AcceptedKit {
         kit,
         text: envelope.kit,
         signer: keys[signer].to_string(),
+    })
+}
+
+/// The version of a kit file this Sage reads and writes.
+pub const KIT_FILE_VERSION: u64 = 1;
+/// What a kit file's name ends with: `acme-eng.sage-kit.json`.
+pub const KIT_FILE_SUFFIX: &str = ".sage-kit.json";
+/// The largest kit file read.
+pub const MAX_KIT_FILE: usize = 1024 * 1024;
+/// The longest name a signer gives, in characters.
+pub const MAX_SIGNER_NAME: usize = 80;
+
+/// A kit as a file, for an account that has no source to keep one in (account kit spec §12):
+/// the signed kit, and the Sage ID that signed it.
+///
+/// `{"sage_kit":1,"signer":{"key":"<Sage ID>","name":"Asha Rao"},"signed":"<the signed kit>"}`
+///
+/// The file proves only that `signer.key` signed the kit. Whether that key is an admin's is
+/// for the person to say, by its fingerprint, the first time; `signer.name` is what the signer
+/// calls themselves and proves nothing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KitFile {
+    pub signer_key: String,
+    pub signer_name: String,
+    pub signed: String,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawKitFile {
+    sage_kit: u64,
+    signer: RawSigner,
+    signed: String,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawSigner {
+    key: String,
+    #[serde(default)]
+    name: String,
+}
+
+impl KitFile {
+    /// The file's text.
+    pub fn to_text(&self) -> String {
+        serde_json::to_string_pretty(&RawKitFile {
+            sage_kit: KIT_FILE_VERSION,
+            signer: RawSigner {
+                key: self.signer_key.clone(),
+                name: self.signer_name.clone(),
+            },
+            signed: self.signed.clone(),
+        })
+        .expect("a kit file serializes")
+    }
+
+    /// The kit, when `signer_key` signed it and it keeps every rule, for the org it names. That
+    /// the key is one this person trusts, and that the kit is not older than the last one, are
+    /// the caller's checks.
+    pub fn open(&self) -> Result<AcceptedKit, KitError> {
+        verify(&self.signed, &self.signer_key, &[], None)
+    }
+}
+
+/// Reads a kit file's text. The kit inside is not read here: `KitFile::open` does that, after
+/// its signature.
+pub fn parse_kit_file(text: &str) -> Result<KitFile, KitError> {
+    let not_one = |why: &str| KitError::Envelope(format!("it is not a Sage kit file: {why}"));
+    if text.len() > MAX_KIT_FILE {
+        return Err(not_one("it is larger than 1 MiB"));
+    }
+    let value: Value = serde_json::from_str(text).map_err(|_| not_one("it is not JSON"))?;
+    match value.get("sage_kit").and_then(Value::as_u64) {
+        Some(KIT_FILE_VERSION) => {}
+        Some(_) => {
+            return Err(KitError::Envelope(
+                "it was saved by a newer Sage".to_string(),
+            ))
+        }
+        None => return Err(not_one("it has no 'sage_kit'")),
+    }
+    let raw: RawKitFile = serde_json::from_value(value).map_err(|e| not_one(&plain_serde(&e)))?;
+    if minisign_verify::PublicKey::from_base64(&raw.signer.key).is_err() {
+        return Err(not_one("its signer's key is not a Sage ID"));
+    }
+    let name = raw.signer.name.trim();
+    if name.chars().count() > MAX_SIGNER_NAME || name.chars().any(char::is_control) {
+        return Err(not_one("its signer's name is too long or not one line"));
+    }
+    Ok(KitFile {
+        signer_key: raw.signer.key,
+        signer_name: name.to_string(),
+        signed: raw.signed,
     })
 }
 
