@@ -730,8 +730,32 @@ where
 /// What the person is asked, in a native dialog, before the kit of `offer` is installed with
 /// `answer` (account kit spec §14): to trust a signer who is new to them, and each piece of
 /// code they allowed to run. `None` when the answer asks for neither.
-pub fn kit_question(offer: &KitOffer, answer: &KitAnswer) -> Option<String> {
-    let mut parts = Vec::new();
+pub fn kit_question(offer: &KitOffer, answer: &KitAnswer) -> String {
+    let kit = &offer.kit;
+    let mut parts = vec![format!(
+        "Install kit #{} for {}?\n\nSigned by Sage ID: {}",
+        kit.seq, kit.org_id, offer.signer_fingerprint
+    )];
+    let holds: Vec<String> = [
+        ("skill", kit.skills.len()),
+        ("plugin", kit.plugins.len()),
+        ("app", kit.apps.len()),
+        ("sol", kit.sols.len()),
+    ]
+    .into_iter()
+    .filter(|(_, count)| *count > 0)
+    .map(|(kind, count)| format!("{count} {kind}{}", if count == 1 { "" } else { "s" }))
+    .collect();
+    if !holds.is_empty() {
+        parts.push(format!("It holds {}.", holds.join(", ")));
+    }
+    if !kit.context.is_empty() {
+        let names: Vec<&str> = kit.context.iter().map(|c| c.name.as_str()).collect();
+        parts.push(format!(
+            "Its rules ({}) will be given to every sol on this PC, yours too.",
+            names.join(", ")
+        ));
+    }
     if !offer.trusted && answer.trust_signer {
         let mut signer = format!(
             "Trust this signer as your admin for {}?\n\nSage ID: {}",
@@ -756,12 +780,9 @@ pub fn kit_question(offer: &KitOffer, answer: &KitAnswer) -> Option<String> {
         .map(|code| format!("- {} {}: {}", code.kind, code.name, code.what))
         .collect();
     if !code.is_empty() {
-        parts.push(format!(
-            "This kit will run on this PC:\n{}",
-            code.join("\n")
-        ));
+        parts.push(format!("You allow on this PC:\n{}", code.join("\n")));
     }
-    (!parts.is_empty()).then(|| parts.join("\n\n"))
+    parts.join("\n\n")
 }
 
 /// `kit_install`, after the person's yes in a native dialog to a new signer and to the code
@@ -784,10 +805,9 @@ where
         )
         .into());
     }
-    if let Some(question) = kit_question(&offer, &answer) {
-        if !ask(question).await {
-            return Err(CmdError::cancelled("declined: nothing was installed"));
-        }
+    // Always: the webview alone installs nothing, not even a kit of a signer trusted before.
+    if !ask(kit_question(&offer, &answer)).await {
+        return Err(CmdError::cancelled("declined: nothing was installed"));
     }
     Ok(rt.kit_install(path, answer).await?)
 }
@@ -803,7 +823,7 @@ pub fn kit_leaks_question(draft: &KitDraft) -> Option<String> {
         .collect();
     (!let_through.is_empty()).then(|| {
         format!(
-            "This kit will go to other people with these names of this PC in it:\n{}",
+            "This kit will go to other people with these details of this PC in it:\n{}",
             let_through.join("\n")
         )
     })
@@ -904,11 +924,13 @@ mod tests {
             trust_signer,
             run: run.iter().map(|key| key.to_string()).collect(),
         };
-        // Nothing to trust and nothing to run: no dialog.
-        assert_eq!(kit_question(&offer, &answer(false, &[])), None);
+        // Nothing to trust and nothing to allow: the install itself is still asked about.
+        let plain = kit_question(&offer, &answer(false, &[]));
+        assert!(plain.starts_with("Install kit #1 for acme-eng?\n\nSigned by Sage ID: AB12 CD34"));
+        assert!(!plain.contains("Trust this signer") && !plain.contains("You allow"));
         // Code that was not allowed is not asked about, and a key of no code asks nothing.
-        assert_eq!(kit_question(&offer, &answer(false, &["app:other"])), None);
-        let asked = kit_question(&offer, &answer(true, &["app:files"])).unwrap();
+        assert_eq!(kit_question(&offer, &answer(false, &["app:other"])), plain);
+        let asked = kit_question(&offer, &answer(true, &["app:files"]));
         assert!(asked.contains("Trust this signer as your admin for acme-eng?"));
         assert!(asked.contains("Sage ID: AB12 CD34"));
         assert!(asked.contains("Calls themselves: Asha Rao"));
@@ -919,12 +941,19 @@ mod tests {
             fingerprint: "EF56 0789".into(),
             name: "Ben".into(),
         }];
-        let asked = kit_question(&offer, &answer(true, &[])).unwrap();
+        let asked = kit_question(&offer, &answer(true, &[]));
         assert!(asked.contains("You already trust for this account:\n- EF56 0789 (Ben)"));
-        assert!(!asked.contains("will run on this PC"));
-        // A signer trusted before is not asked about again.
+        assert!(!asked.contains("You allow"));
+        // A signer trusted before is not asked about again; rules for every sol are said.
         offer.trusted = true;
-        assert_eq!(kit_question(&offer, &answer(true, &[])), None);
+        offer.kit.context.push(dots_core::accounts::KitContext {
+            name: "house-rules".into(),
+            required: false,
+            text: "Ask first.".into(),
+        });
+        let asked = kit_question(&offer, &answer(true, &[]));
+        assert!(!asked.contains("Trust this signer"));
+        assert!(asked.contains("Its rules (house-rules) will be given to every sol on this PC"));
     }
 
     #[test]

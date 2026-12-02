@@ -172,3 +172,40 @@ Phase 1, `tests/accounts_kit_test.rs`: a valid kit; who may sign; a changed text
 
 - The secret check reads patterns. A secret of a shape it does not know is not found; the format's rules (§4) are what keep values out of apps and variables, and the publish screen shows the whole kit.
 - A source's largest value is confirmed per service in phase 2; the 256 KiB limit may come down.
+
+## 15. After the security review (2026-12-02)
+
+A review of §3 to §14 as built found nine gaps. Each is closed as follows.
+
+1. **A joined account's admin list decides.** A kit file whose org id is an account this PC
+   joined opens only when the account's Owner or one of the Admins in its policy signed it.
+   A member's yes to a fingerprint cannot make someone else an admin. For an org id with no
+   account behind it the fingerprint is still all there is.
+2. **A sol with more than a new sol's rights waits for a yes by name.** A kit's sol whose
+   permissions are `trusted` or `custom`, or that runs on a local endpoint, is listed with
+   the code to allow (`sol:<name>`) and is not made until it is allowed.
+3. **A stdio app's variables are shown and limited.** The question a member is asked gives
+   the variables the program is started with. A kit sets no variable that changes what a
+   program loads, where it looks for programs, or where its traffic goes (`PATH`,
+   `NODE_OPTIONS`, `PYTHON*`, `LD_*`, `DYLD_*`, the proxy and certificate variables, and the
+   like).
+4. **Lines a member reads are plain and short.** An argument, a variable's note and a
+   signer's name hold no control, zero-width or direction character. An app has at most 24
+   arguments of 1000 characters together.
+5. **Device names with an ending.** `NUL.txt` and `com1.tar.gz` are refused as `NUL` is, in a
+   kit's rules and again where files are written.
+6. **The leak scan reads more shapes.** A home folder is found when written as `file://`,
+   percent-encoded, or as a WSL share. Two kinds are new and need the admin's yes each: a
+   folder of one PC that is no home folder (a drive path, a share, a mounted volume), and a
+   machine of one network (a private IPv4 address, a `.local`, `.lan`, `.internal`, `.corp`
+   or `.home.arpa` name). A hidden file or folder of a skill (`.env`, `.claude`) never goes
+   into a kit.
+7. **Every variable an app reads is listed.** A `${NAME}` in an app's variables or headers
+   must be in the kit's `env`. An address holds no `${NAME}`.
+8. **The install is always asked about natively.** Even a kit of a signer trusted before,
+   with no code, is installed only after a yes in a native dialog, which also says that the
+   kit's rules are given to every sol on this PC.
+
+Not closed: a signer a member trusted can sign a kit with a very high `seq`, after which no
+lower kit for that org id installs on that PC. Undoing it needs a "forget this team" action,
+which is not built.

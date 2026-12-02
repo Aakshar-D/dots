@@ -2475,6 +2475,8 @@ export const KitLeakKind = z.enum([
   "user_name",
   "computer_name",
   "email",
+  "local_path",
+  "local_address",
 ]);
 // One thing a kit would give away. `shown` of a secret says only what kind it reads as.
 export const KitLeak = z.strictObject({

@@ -24,6 +24,12 @@ function pluginFrom(plugin: Kit["plugins"][number]): string {
     : `${from.plugin} of the ${from.marketplace} marketplace`;
 }
 
+/// The headers an app's address is sent, which name the variables it is given.
+function sends(headers: Record<string, string>): string {
+  const lines = Object.entries(headers).map(([name, value]) => `${name}: ${value}`);
+  return lines.length === 0 ? "" : ` (sends ${lines.join(", ")})`;
+}
+
 /// What a kit holds, by kind, for the person to read before they say yes.
 function Contents({ kit }: { kit: Kit }) {
   const rows: [string, string[]][] = [
@@ -33,7 +39,7 @@ function Contents({ kit }: { kit: Kit }) {
       "Apps",
       kit.apps.map((a) =>
         a.server.transport === "http"
-          ? `${a.name}: ${a.server.url}`
+          ? `${a.name}: ${a.server.url}${sends(a.server.headers)}`
           : `${a.name}: ${[a.server.command, ...a.server.args].join(" ")}`,
       ),
     ],
@@ -55,9 +61,9 @@ function Contents({ kit }: { kit: Kit }) {
           </div>
         ))}
       {kit.context.map((context) => (
-        <details key={context.name} className="text-sm">
+        <details key={context.name} open className="text-sm">
           <summary className="cursor-pointer text-xs font-medium text-muted-foreground">
-            Rules every sol works under: {context.name}
+            Rules given to every sol on this PC, yours too: {context.name}
           </summary>
           <p className="mt-1 whitespace-pre-wrap">{context.text}</p>
         </details>
@@ -216,7 +222,7 @@ export function OpenKitDialog({ onClose }: { onClose: () => void }) {
               {offer.code.length > 0 && (
                 <fieldset aria-label="Runs on this PC" className="flex flex-col gap-1">
                   <legend className="mb-1 text-xs font-medium text-muted-foreground">
-                    Runs on this PC, only if you allow it
+                    Only if you allow it, by name
                   </legend>
                   {offer.code.map((code) => (
                     <label key={code.key} className="flex items-start gap-2 text-sm">

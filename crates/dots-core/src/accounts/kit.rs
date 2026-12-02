@@ -39,6 +39,8 @@ pub const MAX_KIT_ITEMS: usize = 50;
 pub const MAX_KIT_NOTE: usize = 300;
 /// The longest argument of an app's command, in characters.
 const MAX_ARG: usize = 300;
+const MAX_ARGS: usize = 24;
+const MAX_ARGS_CHARS: usize = 1000;
 
 /// A skill: its files by their path inside the skill's folder, `SKILL.md` among them.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -219,6 +221,8 @@ str_enum!(LeakKind {
     UserName => "user_name",
     ComputerName => "computer_name",
     Email => "email",
+    LocalPath => "local_path",
+    LocalAddress => "local_address",
 });
 
 impl LeakKind {
@@ -509,13 +513,27 @@ impl Kit {
                     variable.name
                 )));
             }
-            if variable.note.chars().count() > MAX_KIT_NOTE
-                || variable.note.chars().any(char::is_control)
-            {
+            if variable.note.chars().count() > MAX_KIT_NOTE || variable.note.chars().any(hidden) {
                 return Err(invalid(format!(
                     "variable {}: its note is one line of at most {MAX_KIT_NOTE} characters",
                     variable.name
                 )));
+            }
+        }
+        // A variable an app reads is one the kit lists, so a member sees every name whose
+        // value an app would be given.
+        for app in &self.apps {
+            let values: Vec<&String> = match &app.server {
+                KitServer::Stdio { env, .. } => env.values().collect(),
+                KitServer::Http { headers, .. } => headers.values().collect(),
+            };
+            for name in values.into_iter().filter_map(|value| referenced(value)) {
+                if !self.env.iter().any(|v| v.name.eq_ignore_ascii_case(name)) {
+                    return Err(invalid(format!(
+                        "app {}: it reads the variable {name}, which the kit's 'env' does not list",
+                        app.name
+                    )));
+                }
             }
         }
         let mut seen = HashSet::new();
@@ -547,7 +565,7 @@ fn check_names<'a>(
     let mut seen = HashSet::new();
     for name in names {
         check_name(kind, name).map_err(|e| invalid(format!("{label} {name:?}: {e}")))?;
-        if crate::kit::device_name(name) {
+        if device_part(name) {
             return Err(invalid(format!(
                 "{label} {name:?}: it is a name Windows keeps for a device"
             )));
@@ -640,6 +658,10 @@ fn check_plugin(plugin: &KitPlugin) -> Result<(), KitError> {
 /// An address a kit may hold: `https`, with a host, no sign-in, and no `?` or `#`, where a key
 /// is often put.
 fn check_address(place: &str, what: &str, address: &str) -> Result<(), KitError> {
+    // No `${NAME}`: a variable's value never goes into an address.
+    if address.contains(['$', '{', '}']) || address.chars().any(hidden) {
+        return Err(invalid(format!("{place}: its {what} is not an address")));
+    }
     let url = reqwest::Url::parse(address)
         .map_err(|_| invalid(format!("{place}: its {what} is not an address")))?;
     if url.scheme() != "https" || url.host_str().is_none() {
@@ -676,11 +698,18 @@ fn check_app(app: &KitApp) -> Result<(), KitError> {
                     "{place}: its command must be a program's bare name, such as npx, not a path"
                 )));
             }
+            // Short enough to be read whole in the question a member is asked.
+            let length: usize = args.iter().map(|arg| arg.chars().count()).sum();
+            if args.len() > MAX_ARGS || length > MAX_ARGS_CHARS {
+                return Err(invalid(format!(
+                    "{place}: at most {MAX_ARGS} arguments, of {MAX_ARGS_CHARS} characters together"
+                )));
+            }
             for arg in args {
-                if arg.chars().count() > MAX_ARG || arg.chars().any(char::is_control) {
+                if arg.chars().count() > MAX_ARG || arg.chars().any(hidden) {
                     return Err(invalid(format!(
                         "{place}: an argument is longer than {MAX_ARG} characters or holds a \
-                         control character"
+                         control or hidden character"
                     )));
                 }
                 if is_absolute(arg) {
@@ -691,6 +720,12 @@ fn check_app(app: &KitApp) -> Result<(), KitError> {
             }
             for (name, value) in env {
                 check_variable_name(name).map_err(|e| invalid(format!("{place}: {e}")))?;
+                if loader_variable(name) {
+                    return Err(invalid(format!(
+                        "{place}: {name} changes what a program loads or where it looks; a kit \
+                         does not set it"
+                    )));
+                }
                 if !is_reference(value, false) && !word(value) {
                     return Err(invalid(format!(
                         "{place}: {name} must be a ${{NAME}} reference to a variable, or one \
@@ -748,7 +783,7 @@ fn is_kit_path(path: &str) -> bool {
                 && !part.starts_with(' ')
                 && !part.ends_with(' ')
                 && !part.ends_with('.')
-                && !crate::kit::device_name(part)
+                && !device_part(part)
                 && part
                     .chars()
                     .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | ' '))
@@ -757,6 +792,133 @@ fn is_kit_path(path: &str) -> bool {
 
 /// Whether an argument is a path that holds only on one PC: a drive, a share, the home folder,
 /// or a path from the root with a folder in it. `/c`, a flag, is not one.
+/// Whether `c` could make a line read other than it is: a control character, a line or
+/// paragraph separator, or a character that draws nothing or turns the order of the text
+/// (zero-width ones, the direction marks, embeddings, overrides and isolates, the tags).
+pub(crate) fn hidden(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            '\u{ad}'
+                | '\u{61c}'
+                | '\u{180e}'
+                | '\u{200b}'..='\u{200f}'
+                | '\u{2028}'..='\u{202e}'
+                | '\u{2060}'..='\u{206f}'
+                | '\u{feff}'
+                | '\u{fff9}'..='\u{fffb}'
+                | '\u{e0000}'..='\u{e007f}'
+        )
+}
+
+/// Whether a file or a folder named `part` would be a device on Windows: `NUL`, and `NUL.txt`
+/// or `com1.tar.gz` too, since Windows looks only at what stands before the first dot.
+pub(crate) fn device_part(part: &str) -> bool {
+    crate::kit::device_name(part.split('.').next().unwrap_or(part))
+}
+
+/// Whether the variable `name` changes what a program loads, where it looks for programs, or
+/// where its traffic goes. A kit's app sets none of these on a member's PC.
+fn loader_variable(name: &str) -> bool {
+    let name = name.to_ascii_uppercase();
+    const NAMES: &[&str] = &[
+        "PATH",
+        "PATHEXT",
+        "COMSPEC",
+        "SHELL",
+        "ENV",
+        "BASH_ENV",
+        "IFS",
+        "HOME",
+        "USERPROFILE",
+        "APPDATA",
+        "LOCALAPPDATA",
+        "PROGRAMDATA",
+        "TEMP",
+        "TMP",
+        "TMPDIR",
+        "SYSTEMROOT",
+        "WINDIR",
+        "CLASSPATH",
+        "PSMODULEPATH",
+        "NODE_OPTIONS",
+        "NODE_PATH",
+        "NODE_EXTRA_CA_CERTS",
+        "JAVA_TOOL_OPTIONS",
+        "_JAVA_OPTIONS",
+        "JDK_JAVA_OPTIONS",
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "ALL_PROXY",
+        "NO_PROXY",
+        "SSL_CERT_FILE",
+        "SSL_CERT_DIR",
+        "REQUESTS_CA_BUNDLE",
+        "CURL_CA_BUNDLE",
+        "EDITOR",
+        "VISUAL",
+        "PAGER",
+        "BROWSER",
+    ];
+    const STARTS: &[&str] = &[
+        "LD_",
+        "DYLD_",
+        "PYTHON",
+        "PERL",
+        "RUBY",
+        "GEM_",
+        "BUNDLE_",
+        "GIT_",
+        "NPM_",
+        "YARN_",
+        "PNPM_",
+        "BUN_",
+        "DENO_",
+        "UV_",
+        "PIP_",
+        "CARGO_",
+        "RUST",
+        "DOTNET_",
+        "COREHOST_",
+        "COMPLUS_",
+        "CORECLR_",
+        "ELECTRON_",
+        "XDG_",
+    ];
+    NAMES.contains(&name.as_str()) || STARTS.iter().any(|start| name.starts_with(start))
+}
+
+/// The variable a `${NAME}` in `value` names.
+fn referenced(value: &str) -> Option<&str> {
+    let rest = &value[value.find("${")? + 2..];
+    Some(&rest[..rest.find('}')?])
+}
+
+/// `text` with each `%41` turned into the character it stands for, so a path written as part
+/// of an address (`C%3A%5CUsers%5Casha`) is read as the path it is.
+fn percent_decoded(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let hex = |b: u8| (b as char).to_digit(16).map(|d| d as u8);
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut at = 0;
+    while at < bytes.len() {
+        let pair = (bytes[at] == b'%' && at + 2 < bytes.len())
+            .then(|| hex(bytes[at + 1]).zip(hex(bytes[at + 2])))
+            .flatten();
+        match pair {
+            Some((high, low)) => {
+                out.push(high * 16 + low);
+                at += 3;
+            }
+            None => {
+                out.push(bytes[at]);
+                at += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
 fn is_absolute(arg: &str) -> bool {
     let bytes = arg.as_bytes();
     let drive = bytes.len() >= 3
@@ -862,14 +1024,24 @@ pub fn secrets_in(text: &str) -> Vec<&'static str> {
 pub fn device_details_in(text: &str, device: &Device) -> Vec<(LeakKind, String)> {
     // `C:\Users\asha`, and `/Users/asha` or `/home/asha` where a path starts: not inside an
     // address such as `api.github.com/users/asha`. Each gives the folder, then the name.
-    static HOMES: OnceLock<[Regex; 2]> = OnceLock::new();
+    static HOMES: OnceLock<[Regex; 3]> = OnceLock::new();
     let homes = HOMES.get_or_init(|| {
         [
             r#"(?i)\b([a-z]:[\\/]+(?:users|documents and settings)[\\/]+([^\\/\s"'`)\]>,;:]+))"#,
-            r#"(?im)(?:^|[\s"'`=(\[,;])(/(?:users|home)/([^\\/\s"'`)\]>,;:]+))"#,
+            r#"(?im)(?:^|[\s"'`=(\[,;]|file://)(/(?:users|home)/([^\\/\s"'`)\]>,;:]+))"#,
+            // A Linux home as Windows names it: `\\wsl$\Ubuntu\home\asha`.
+            r#"(?i)(\\\\wsl[$.][^\\/\s]*[\\/]+[^\\/\s]+[\\/]+home[\\/]+([^\\/\s"'`)\]>,;:]+))"#,
         ]
         .map(|pattern| Regex::new(pattern).expect("a regex"))
     });
+    // The text as written, and as it reads once `%5C` and the like are decoded.
+    let decoded = percent_decoded(text);
+    let both = if decoded == text {
+        text.to_string()
+    } else {
+        format!("{text}\n{decoded}")
+    };
+    let text = both.as_str();
     let mut found: Vec<(LeakKind, String)> = Vec::new();
     let mut add = |kind: LeakKind, shown: String| {
         if !found.iter().any(|(k, s)| *k == kind && *s == shown) {
@@ -887,6 +1059,55 @@ pub fn device_details_in(text: &str, device: &Device) -> Vec<(LeakKind, String)>
         let ours = !device.user_name.is_empty() && name.eq_ignore_ascii_case(&device.user_name);
         if ours || !stand_in {
             add(LeakKind::HomeFolder, folder.to_string());
+        }
+    }
+    // A folder of one PC that is no home folder, and a machine of one network: the admin
+    // says whether each is theirs.
+    static PATHS: OnceLock<[Regex; 2]> = OnceLock::new();
+    let paths = PATHS.get_or_init(|| {
+        [
+            r#"(?i)(\b[a-z]:[\\/]+[^\s"'`)\]>,;]+|\\\\[a-z0-9._$-]{2,}\\[a-z0-9$][^\s"'`)\]>,;]*)"#,
+            r#"(?im)(?:^|[\s"'`=(\[,;])(/(?:volumes|mnt|media)/[^\s"'`)\]>,;]+)"#,
+        ]
+        .map(|pattern| Regex::new(pattern).expect("a regex"))
+    });
+    for path in paths.iter().flat_map(|re| re.captures_iter(text)) {
+        let path = &path[1];
+        let inside = path
+            .trim_start_matches(|c: char| c.is_ascii_alphabetic())
+            .trim_start_matches([':', '\\', '/'])
+            .to_ascii_lowercase();
+        // A home folder is named above; these are the same on every PC.
+        let common = [
+            "users",
+            "documents and settings",
+            "windows",
+            "program",
+            "programdata",
+        ]
+        .iter()
+        .any(|start| inside.starts_with(start));
+        if !common && !inside.is_empty() {
+            add(LeakKind::LocalPath, path.chars().take(80).collect());
+        }
+    }
+    static ADDRESSES: OnceLock<[Regex; 2]> = OnceLock::new();
+    let addresses = ADDRESSES.get_or_init(|| {
+        [
+            r"\b(?:10\.\d{1,3}|192\.168|172\.(?:1[6-9]|2\d|3[01])|169\.254)\.\d{1,3}\.\d{1,3}\b",
+            r"(?i)\b[a-z0-9][a-z0-9.-]*\.(?:local|lan|internal|corp|home\.arpa)\b",
+        ]
+        .map(|pattern| Regex::new(pattern).expect("a regex"))
+    });
+    for hit in addresses.iter().flat_map(|re| re.find_iter(text)) {
+        // Not a part of something longer: `1.10.0.0.1`, `.env.local`, `settings.local.json`.
+        let before = text[..hit.start()].chars().next_back();
+        let mut after = text[hit.end()..].chars();
+        let goes_on = after.next() == Some('.') && after.next().is_some_and(char::is_alphanumeric);
+        let joined = before.is_some_and(|c| matches!(c, '.' | '-' | '_'));
+        let shown = hit.as_str();
+        if !goes_on && !joined && !shown.eq_ignore_ascii_case("host.docker.internal") {
+            add(LeakKind::LocalAddress, shown.to_string());
         }
     }
     let lower = text.to_lowercase();
@@ -1094,7 +1315,7 @@ pub fn parse_kit_file(text: &str) -> Result<KitFile, KitError> {
         return Err(not_one("its signer's key is not a Sage ID"));
     }
     let name = raw.signer.name.trim();
-    if name.chars().count() > MAX_SIGNER_NAME || name.chars().any(char::is_control) {
+    if name.chars().count() > MAX_SIGNER_NAME || name.chars().any(hidden) {
         return Err(not_one("its signer's name is too long or not one line"));
     }
     Ok(KitFile {

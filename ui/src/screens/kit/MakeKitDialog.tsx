@@ -29,6 +29,8 @@ const LEAK: Record<KitLeak["kind"], string> = {
   user_name: "this PC's user name",
   computer_name: "this PC's name",
   email: "your email address",
+  local_path: "a folder of one PC",
+  local_address: "a machine of one network",
 };
 
 type Repo = { source: string; commit: string };

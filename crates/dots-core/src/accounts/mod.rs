@@ -31,8 +31,8 @@ pub use kit::{
     MAX_KIT_FILE_BYTES, MAX_KIT_ITEMS, MAX_KIT_NOTE, MAX_SIGNER_NAME, MAX_SKILL_FILES,
 };
 pub use kit_install::{
-    app_key, code_items, plugin_key, write_folder, AcceptedMark, CodeItem, ItemNote, KitAnswer,
-    KitInstalled, KitItem, KitOffer, KnownSigner, OfferState, TrustedSigner,
+    app_key, code_items, plugin_key, sol_key, write_folder, AcceptedMark, CodeItem, ItemNote,
+    KitAnswer, KitInstalled, KitItem, KitOffer, KnownSigner, OfferState, TrustedSigner,
 };
 pub use kit_make::{
     draft_kit, read_skill_files, DraftLeak, KitDraft, KitInputs, KitPick, KitPicks, KitPluginPick,

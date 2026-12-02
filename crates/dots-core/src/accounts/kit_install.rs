@@ -11,7 +11,9 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use super::kit::{Kit, KitServer, PluginFrom};
+use super::kit::{device_part, Kit, KitServer, PluginFrom};
+use crate::model::{DotSpec, EngineKind};
+use crate::policy::Preset;
 use crate::{Error, Result};
 
 /// A Sage ID the person said is their admin's, for one org id.
@@ -55,7 +57,7 @@ pub enum OfferState {
 /// Code of a kit that would run on this PC, which the person allows by `key`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct CodeItem {
-    /// `app:<name>` or `plugin:<name>`.
+    /// `app:<name>`, `plugin:<name>` or `sol:<name>`.
     pub key: String,
     pub kind: String,
     pub name: String,
@@ -136,6 +138,10 @@ impl KitInstalled {
         self.installed.push(note(kind, name, ""));
     }
 
+    pub fn done_with(&mut self, kind: &str, name: &str, why: impl Into<String>) {
+        self.installed.push(note(kind, name, why));
+    }
+
     pub fn wait(&mut self, kind: &str, name: &str, why: impl Into<String>) {
         self.waiting.push(note(kind, name, why));
     }
@@ -163,19 +169,49 @@ pub fn plugin_key(name: &str) -> String {
     format!("plugin:{name}")
 }
 
-/// The code of `kit` that would run on a member's PC: each stdio app's command, and each
-/// plugin with hooks.
+/// The key a person allows a sol with more than a new sol's rights by.
+pub fn sol_key(name: &str) -> String {
+    format!("sol:{name}")
+}
+
+/// What a person should know about a kit's sol before it is made on their PC: nothing for a
+/// sol with a new sol's permissions that runs on the usual engine.
+fn sol_cautions(spec: &DotSpec) -> Vec<String> {
+    let mut cautions = Vec::new();
+    if matches!(spec.policy.preset, Preset::Trusted | Preset::Custom) {
+        cautions.push(format!(
+            "its permissions are {}, not a new sol's",
+            spec.policy.preset.as_str()
+        ));
+    }
+    if spec.engine == EngineKind::Local {
+        cautions.push(format!(
+            "it sends its work to the endpoint {}",
+            spec.endpoint_url.as_deref().unwrap_or("set on this PC")
+        ));
+    }
+    cautions
+}
+
+/// What of `kit` a member allows by name before it is put on their PC: each stdio app's
+/// command with the variables it is started with, each plugin with hooks, and each sol whose
+/// permissions or engine are not a new sol's.
 pub fn code_items(kit: &Kit) -> Vec<CodeItem> {
     let mut code = Vec::new();
     for app in &kit.apps {
-        if let KitServer::Stdio { command, args, .. } = &app.server {
+        if let KitServer::Stdio { command, args, env } = &app.server {
             let mut line = vec![command.clone()];
             line.extend(args.iter().cloned());
+            let mut what = format!("starts the program: {}", line.join(" "));
+            if !env.is_empty() {
+                let set: Vec<String> = env.iter().map(|(k, v)| format!("{k}={v}")).collect();
+                what.push_str(&format!("; with {}", set.join(", ")));
+            }
             code.push(CodeItem {
                 key: app_key(&app.name),
                 kind: "app".into(),
                 name: app.name.clone(),
-                what: format!("starts the program: {}", line.join(" ")),
+                what,
             });
         }
     }
@@ -196,6 +232,20 @@ pub fn code_items(kit: &Kit) -> Vec<CodeItem> {
             name: plugin.name.clone(),
             what: format!("runs the hooks of the plugin {from}"),
         });
+    }
+    for sol in &kit.sols {
+        let cautions = sol
+            .spec()
+            .map(|spec| sol_cautions(&spec))
+            .unwrap_or_default();
+        if !cautions.is_empty() {
+            code.push(CodeItem {
+                key: sol_key(&sol.name),
+                kind: "sol".into(),
+                name: sol.name.clone(),
+                what: cautions.join("; "),
+            });
+        }
     }
     code
 }
@@ -263,6 +313,7 @@ fn plain_part(part: &str) -> bool {
         && part != "."
         && part != ".."
         && !part.ends_with(['.', ' '])
+        && !device_part(part)
         && !part.chars().any(|c| {
             c.is_control() || matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|')
         })
