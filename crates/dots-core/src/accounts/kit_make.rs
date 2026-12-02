@@ -207,7 +207,8 @@ pub fn draft_kit(picks: &KitPicks, inputs: &KitInputs) -> KitDraft {
                 commit: repo.commit.trim().to_ascii_lowercase(),
             },
             (None, Some(id)) => match id.rsplit_once('@') {
-                Some((_, marketplace)) if !marketplace.is_empty() => PluginFrom::Marketplace {
+                Some((plugin, marketplace)) if !marketplace.is_empty() => PluginFrom::Marketplace {
+                    plugin: plugin.to_string(),
                     marketplace: marketplace.to_string(),
                     source: None,
                     version: inputs

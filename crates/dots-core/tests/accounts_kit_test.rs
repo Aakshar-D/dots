@@ -46,7 +46,8 @@ fn kit_json() -> Value {
                 "kind": "repo", "source": "https://github.com/acme/house-tools",
                 "commit": COMMIT } },
             { "name": "code-review", "from": {
-                "kind": "marketplace", "marketplace": "claude-plugins-official",
+                "kind": "marketplace", "plugin": "code-review",
+                "marketplace": "claude-plugins-official",
                 "source": "https://github.com/anthropics/claude-plugins-official",
                 "version": "1.4.0" } }
         ],
@@ -285,17 +286,24 @@ fn a_plugin_of_a_marketplace_is_named_not_copied() {
     assert_eq!(
         kit.plugins[1].from,
         PluginFrom::Marketplace {
+            plugin: "code-review".into(),
             marketplace: "claude-plugins-official".into(),
             source: Some("https://github.com/anthropics/claude-plugins-official".into()),
             version: Some("1.4.0".into()),
         }
     );
     // The marketplace's address and the version may be left out.
-    let bare = json!({"kind": "marketplace", "marketplace": "claude-plugins-official"});
+    let bare = json!({
+        "kind": "marketplace", "plugin": "code-review", "marketplace": "claude-plugins-official"
+    });
     let kit = parse_kit(&with("/plugins/1/from", bare).to_string(), ORG).unwrap();
     assert_eq!(parse_kit(&kit.to_text(), ORG).unwrap(), kit);
 
     assert!(invalid(&with("/plugins/1/from/marketplace", json!("../x"))).contains("marketplace"));
+    // Which plugin of the marketplace it is must be said, and be a plain name.
+    assert!(invalid(&with("/plugins/1/from/plugin", json!("../x"))).contains("plugin's name"));
+    let unnamed = json!({"kind": "marketplace", "marketplace": "claude-plugins-official"});
+    assert!(invalid(&with("/plugins/1/from", unnamed)).contains("plugin"));
     assert!(invalid(&with(
         "/plugins/1/from/source",
         json!("http://github.com/a/b")

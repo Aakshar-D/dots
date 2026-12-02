@@ -78,6 +78,8 @@ pub enum PluginFrom {
     /// A plugin of a Claude Code marketplace, by the marketplace's name. What a version holds
     /// is the marketplace's to say, so this is not pinned as a commit is.
     Marketplace {
+        /// The plugin's own name in the marketplace, which need not be its Library name.
+        plugin: String,
         marketplace: String,
         /// The `https` address of the marketplace's repository, for a member who does not
         /// have that marketplace yet.
@@ -384,14 +386,20 @@ impl Kit {
             let from = match &plugin.from {
                 PluginFrom::Repo { source, .. } => source.clone(),
                 PluginFrom::Marketplace {
+                    plugin,
                     marketplace,
                     source,
                     version,
-                } => [Some(marketplace.clone()), source.clone(), version.clone()]
-                    .into_iter()
-                    .flatten()
-                    .collect::<Vec<_>>()
-                    .join("\n"),
+                } => [
+                    Some(plugin.clone()),
+                    Some(marketplace.clone()),
+                    source.clone(),
+                    version.clone(),
+                ]
+                .into_iter()
+                .flatten()
+                .collect::<Vec<_>>()
+                .join("\n"),
             };
             pieces.push((
                 format!("plugin {}", plugin.name),
@@ -591,10 +599,21 @@ fn check_plugin(plugin: &KitPlugin) -> Result<(), KitError> {
             }
         }
         PluginFrom::Marketplace {
+            plugin: named,
             marketplace,
             source,
             version,
         } => {
+            let word = !named.is_empty()
+                && named.len() <= 64
+                && named
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'));
+            if !word {
+                return Err(invalid(format!(
+                    "{place}: the plugin's name in its marketplace is 1 to 64 characters of                      A-Z, a-z, 0-9, '.', '_' or '-'"
+                )));
+            }
             check_name(LibraryKind::Plugin, marketplace)
                 .map_err(|e| invalid(format!("{place}: its marketplace: {e}")))?;
             if let Some(source) = source {
