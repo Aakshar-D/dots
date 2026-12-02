@@ -16,9 +16,9 @@ use tokio::sync::Mutex;
 use zeroize::Zeroizing;
 
 use super::{
-    collect_entries, endpoint, path_segments, read_json, request_failed, roster_text,
-    status_failed, Fetched, Field, PublishError, Source, SourceCreds, SourceError, POLICY_ENTRY,
-    ROSTER_ENTRY,
+    collect_entries, endpoint, path_segments, read_json, request_failed, signed_text,
+    status_failed, Fetched, Field, PublishError, Source, SourceCreds, SourceError, KIT_ENTRY,
+    POLICY_ENTRY, ROSTER_ENTRY,
 };
 use crate::vault::org::{BaoAuth, OpenBaoSettings};
 
@@ -73,16 +73,24 @@ impl CachedToken {
     }
 }
 
-/// The two reads of a fetch, and the names they go by in messages.
+/// The reads of a fetch, and the names they go by in messages.
 struct Reads {
     env: Url,
     env_name: String,
     policy: Url,
     policy_name: String,
-    roster: Url,
-    roster_name: String,
-    /// The roster as the KV v2 API names it, `secret/data/dots/roster`, for a refused write.
-    roster_write_name: String,
+    roster: Signed,
+    kit: Signed,
+}
+
+/// Where a signed text that is written from Dots is kept: the member list or the kit.
+struct Signed {
+    /// The key it is kept under: `DOTS_ROSTER` or `DOTS_KIT`.
+    entry: &'static str,
+    url: Url,
+    name: String,
+    /// The place as the KV v2 API names it, `secret/data/dots/roster`, for a refused write.
+    write_name: String,
 }
 
 #[derive(Deserialize)]
@@ -151,14 +159,21 @@ impl OpenBao {
             endpoint(self.address(), segments)
         };
         let name = |leaf: &str| format!("{}/{}/{leaf}", mount.join("/"), path.join("/"));
+        let signed = |entry: &'static str, leaf: &'static str| {
+            Ok::<Signed, SourceError>(Signed {
+                entry,
+                url: url(leaf)?,
+                name: name(leaf),
+                write_name: format!("{}/data/{}/{leaf}", mount.join("/"), path.join("/")),
+            })
+        };
         Ok(Reads {
             env: url("env")?,
             env_name: name("env"),
             policy: url("policy")?,
             policy_name: name("policy"),
-            roster: url("roster")?,
-            roster_name: name("roster"),
-            roster_write_name: format!("{}/data/{}/roster", mount.join("/"), path.join("/")),
+            roster: signed(ROSTER_ENTRY, "roster")?,
+            kit: signed(KIT_ENTRY, "kit")?,
         })
     }
 
@@ -203,7 +218,8 @@ impl OpenBao {
         Ok(request)
     }
 
-    /// Reads the entries, then the policy, then the roster if there is one, with `token`.
+    /// Reads the entries, then the policy, then the roster and the kit if there are any, with
+    /// `token`.
     async fn read(&self, reads: &Reads, token: &str) -> Result<Fetched, SourceError> {
         let env = self.read_kv(&reads.env, &reads.env_name, token).await?;
         let Some(env) = env else {
@@ -225,42 +241,47 @@ impl OpenBao {
         let Field::Text(mut policy) = policy else {
             return Err(SourceError::Invalid(format!("{POLICY_ENTRY} is not text")));
         };
-        let (roster, roster_note) = self.read_roster(reads, token).await?;
+        let (roster, roster_note) = self.read_signed(&reads.roster, token).await?;
+        // A kit this token may not read is no kit: an ACL written before kits grants no read
+        // of it, and nothing of the account depends on one.
+        let (kit, _) = self.read_signed(&reads.kit, token).await?;
         Ok(Fetched {
             entries,
             policy: std::mem::take(&mut *policy),
             roster,
             roster_note,
+            kit,
         })
     }
 
-    /// The roster at `<path>/roster`, and why there is none when the token may not read it.
-    /// No secret there (404, 204), none with the key, or a refusal (401, 403) is no roster: a
-    /// phase 1 ACL grants only `env` and `policy`, and that token is not revoked (members spec
-    /// §6.5). Any other failure is the policy read's: server trouble and timeouts are
-    /// `Unreachable`, never no roster.
-    async fn read_roster(
+    /// The roster at `<path>/roster` or the kit at `<path>/kit`, and why there is none when the
+    /// token may not read it. No secret there (404, 204), none with the key, or a refusal (401,
+    /// 403) is none: a phase 1 ACL grants only `env` and `policy`, and that token is not revoked
+    /// (members spec §6.5). Any other failure is the policy read's: server trouble and timeouts
+    /// are `Unreachable`, never none.
+    async fn read_signed(
         &self,
-        reads: &Reads,
+        place: &Signed,
         token: &str,
     ) -> Result<(Option<String>, Option<String>), SourceError> {
-        let response = self.get(&reads.roster, token).await?;
+        let response = self.get(&place.url, token).await?;
         let status = response.status();
         if matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) {
             let note = format!(
-                "can't read {ROSTER_ENTRY} at {} (HTTP {})",
-                reads.roster_name,
+                "can't read {} at {} (HTTP {})",
+                place.entry,
+                place.name,
                 status.as_u16()
             );
             return Ok((None, Some(note)));
         }
-        let roster = self
-            .kv_answer(response, &reads.roster_name)
+        let text = self
+            .kv_answer(response, &place.name)
             .await?
-            .and_then(|mut keys| keys.remove(ROSTER_ENTRY))
-            .map(roster_text)
+            .and_then(|mut keys| keys.remove(place.entry))
+            .map(|field| signed_text(place.entry, field))
             .transpose()?;
-        Ok((roster, None))
+        Ok((text, None))
     }
 
     /// One KV v2 read: its keys, or `None` when nothing is there (404, 204 or no data).
@@ -442,21 +463,20 @@ impl OpenBao {
         fetched
     }
 
-    /// One KV v2 write of `signed` as `DOTS_ROSTER`. Any 2xx is done; the answer's body, which
-    /// holds only version metadata, is not read.
-    async fn write_roster(
+    /// One KV v2 write of `signed` as `DOTS_ROSTER` or `DOTS_KIT`. Any 2xx is done; the
+    /// answer's body, which holds only version metadata, is not read.
+    async fn write_signed(
         &self,
-        url: &Url,
-        name: &str,
+        place: &Signed,
         token: &str,
         signed: &str,
     ) -> Result<(), SourceError> {
         let body = Zeroizing::new(
-            serde_json::to_vec(&serde_json::json!({ "data": { ROSTER_ENTRY: signed } }))
-                .expect("a roster body serializes"),
+            serde_json::to_vec(&serde_json::json!({ "data": { (place.entry): signed } }))
+                .expect("a signed text's body serializes"),
         );
         let response = self
-            .request(self.http.post(url.clone()), Some(token))?
+            .request(self.http.post(place.url.clone()), Some(token))?
             .header(reqwest::header::CONTENT_TYPE, "application/json")
             .body(body.to_vec())
             .send()
@@ -465,7 +485,7 @@ impl OpenBao {
         match response.status() {
             s if s.is_success() => Ok(()),
             StatusCode::SERVICE_UNAVAILABLE => Err(self.not_ready()),
-            s => Err(status_failed(self.address(), name, s)),
+            s => Err(status_failed(self.address(), &place.write_name, s)),
         }
     }
 
@@ -473,7 +493,7 @@ impl OpenBao {
     /// good; if the source refuses the write with it, one new login and one more try.
     async fn write_with_login(
         &self,
-        reads: &Reads,
+        place: &Signed,
         mount: &str,
         username: &str,
         password: &str,
@@ -483,24 +503,14 @@ impl OpenBao {
         let creds = creds_hash(username, password);
         let mut cached = self.login.lock().await;
         if let Some(c) = cached.as_ref().filter(|c| c.usable(&creds)) {
-            match self
-                .write_roster(&reads.roster, &reads.roster_write_name, &c.token, signed)
-                .await
-            {
+            match self.write_signed(place, &c.token, signed).await {
                 Err(SourceError::Denied(_)) => {}
                 done => return done,
             }
         }
         *cached = None;
         let token = self.log_in(&url, mount, password, creds).await?;
-        let done = self
-            .write_roster(
-                &reads.roster,
-                &reads.roster_write_name,
-                &token.token,
-                signed,
-            )
-            .await;
+        let done = self.write_signed(place, &token.token, signed).await;
         if !matches!(done, Err(SourceError::Denied(_))) {
             *cached = Some(token);
         }
@@ -604,12 +614,27 @@ impl Source for OpenBao {
     }
 
     async fn publish_roster(&self, creds: &SourceCreds, signed: &str) -> Result<(), PublishError> {
-        let reads = self.reads()?;
+        self.publish(&self.reads()?.roster, creds, signed).await
+    }
+
+    async fn publish_kit(&self, creds: &SourceCreds, signed: &str) -> Result<(), PublishError> {
+        self.publish(&self.reads()?.kit, creds, signed).await
+    }
+}
+
+impl OpenBao {
+    /// Writes `signed` to `place` with the sign-in details the join code asks for.
+    async fn publish(
+        &self,
+        place: &Signed,
+        creds: &SourceCreds,
+        signed: &str,
+    ) -> Result<(), PublishError> {
         let auth = self.settings.auth;
         match (auth, creds) {
-            (BaoAuth::Token, SourceCreds::Token { token }) if !token.is_empty() => Ok(self
-                .write_roster(&reads.roster, &reads.roster_write_name, token, signed)
-                .await?),
+            (BaoAuth::Token, SourceCreds::Token { token }) if !token.is_empty() => {
+                Ok(self.write_signed(place, token, signed).await?)
+            }
             (BaoAuth::Token, _) => Err(SourceError::Invalid(
                 "this org's OpenBao signs in with a token, so it needs a token".into(),
             )
@@ -619,7 +644,7 @@ impl Source for OpenBao {
             {
                 let mount = self.settings.login_mount().unwrap_or(auth.as_str());
                 Ok(self
-                    .write_with_login(&reads, mount, username, password, signed)
+                    .write_with_login(place, mount, username, password, signed)
                     .await?)
             }
             (_, _) => Err(SourceError::Invalid(format!(

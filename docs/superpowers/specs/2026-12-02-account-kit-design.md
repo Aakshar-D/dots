@@ -60,7 +60,7 @@ A kit that breaks one is refused whole, whoever signed it.
 
 - Signed by the root key or a key in the policy's `admins`, over the exact text. `org_id` matches the join code. `seq` is greater than the last accepted kit's.
 - No unknown field anywhere. There is no field a value of a variable could be put in.
-- At most 384 KiB of kit text, 50 items of a kind, 24 files of 64 KiB in a skill.
+- At most 256 KiB of kit text, 50 items of a kind, 24 files of 64 KiB in a skill.
 - Names follow the Library's rules, are not names Windows keeps for devices, and no two of a kind are the same without case.
 - **Skill**: has `SKILL.md`; each path stays inside the skill's folder (`/` between parts, no `.` or `..`, no drive, no backslash).
 - **Plugin**: `source` is an `https` address with no sign-in, `?` or `#`; `commit` is 40 hex digits, so what was signed cannot move.
@@ -122,4 +122,4 @@ Phase 1, `tests/accounts_kit_test.rs`: a valid kit; who may sign; a changed text
 ## 11. Known gaps
 
 - The secret check reads patterns. A secret of a shape it does not know is not found; the format's rules (§4) are what keep values out of apps and variables, and the publish screen shows the whole kit.
-- A source's largest value is confirmed per service in phase 2; the 384 KiB limit may come down.
+- A source's largest value is confirmed per service in phase 2; the 256 KiB limit may come down.

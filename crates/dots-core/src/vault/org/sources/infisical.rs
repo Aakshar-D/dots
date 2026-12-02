@@ -21,9 +21,9 @@ use tokio::sync::Mutex;
 use zeroize::Zeroizing;
 
 use super::{
-    collect_entries, endpoint, is_dot_segment, read_json, request_failed, roster_text,
-    status_failed, Fetched, Field, PublishError, Source, SourceCreds, SourceError, POLICY_ENTRY,
-    ROSTER_ENTRY,
+    collect_entries, endpoint, is_dot_segment, read_json, request_failed, signed_text,
+    status_failed, Fetched, Field, PublishError, Source, SourceCreds, SourceError, KIT_ENTRY,
+    POLICY_ENTRY, ROSTER_ENTRY,
 };
 use crate::vault::entries::check_variable_name;
 use crate::vault::org::InfisicalSettings;
@@ -202,7 +202,8 @@ impl Infisical {
         })
     }
 
-    /// Reads the entries, then the policy and the roster if there is one, with `token`.
+    /// Reads the entries, then the policy, and the roster and the kit if there are any, with
+    /// `token`.
     async fn read(&self, reads: &Reads, token: &str) -> Result<Fetched, SourceError> {
         let Some(secrets) = self.list(&reads.env, &reads.env_name, token).await? else {
             return Err(SourceError::Invalid(format!(
@@ -212,26 +213,25 @@ impl Infisical {
         };
         let entries = shared_entries(secrets, &reads.env_name)?;
 
-        // The roster sits beside the policy, so one listing holds both.
+        // The roster and the kit sit beside the policy, so one listing holds all three.
         let mut beside = self
             .list(&reads.policy, &reads.policy_name, token)
             .await?
             .unwrap_or_default();
         beside.retain(|s| !s.is_personal());
-        let roster = match beside
-            .iter()
-            .position(|s| s.key.as_deref() == Some(ROSTER_ENTRY))
-        {
-            None => None,
-            Some(at) => {
-                let field = match (beside[at].hidden, beside[at].value.take()) {
-                    (Some(true), _) => return Err(hidden(ROSTER_ENTRY)),
-                    (_, Some(field)) => field,
-                    (_, None) => return Err(no_value(ROSTER_ENTRY)),
-                };
-                Some(roster_text(field)?)
-            }
+        let mut signed = |entry: &str| -> Result<Option<String>, SourceError> {
+            let Some(at) = beside.iter().position(|s| s.key.as_deref() == Some(entry)) else {
+                return Ok(None);
+            };
+            let field = match (beside[at].hidden, beside[at].value.take()) {
+                (Some(true), _) => return Err(hidden(entry)),
+                (_, Some(field)) => field,
+                (_, None) => return Err(no_value(entry)),
+            };
+            signed_text(entry, field).map(Some)
         };
+        let roster = signed(ROSTER_ENTRY)?;
+        let kit = signed(KIT_ENTRY)?;
         let policy = beside
             .into_iter()
             .find(|s| s.key.as_deref() == Some(POLICY_ENTRY))
@@ -249,6 +249,7 @@ impl Infisical {
             policy: std::mem::take(&mut *policy),
             roster,
             roster_note: None,
+            kit,
         })
     }
 
@@ -290,15 +291,17 @@ impl Infisical {
         }
     }
 
-    /// Writes `DOTS_ROSTER` into the policy folder `folder`, where the reads find it: an update
-    /// (`PATCH`), or a create (`POST`) when the secret is not there yet and the update says 404.
-    async fn write_roster(
+    /// Writes `DOTS_ROSTER` or `DOTS_KIT` (`entry`) into the policy folder `folder`, where the
+    /// reads find it: an update (`PATCH`), or a create (`POST`) when the secret is not there
+    /// yet and the update says 404.
+    async fn write_signed(
         &self,
+        entry: &str,
         folder: &str,
         token: &str,
         signed: &str,
     ) -> Result<(), SourceError> {
-        let url = endpoint(&self.site, ["api", "v4", "secrets", ROSTER_ENTRY])?;
+        let url = endpoint(&self.site, ["api", "v4", "secrets", entry])?;
         let body = Zeroizing::new(
             serde_json::to_vec(&serde_json::json!({
                 "projectId": self.settings.project_id,
@@ -307,9 +310,9 @@ impl Infisical {
                 "secretValue": signed,
                 "type": "shared",
             }))
-            .expect("a roster body serializes"),
+            .expect("a signed text's body serializes"),
         );
-        let name = format!("{ROSTER_ENTRY} at {}:{folder}", self.settings.environment);
+        let name = format!("{entry} at {}:{folder}", self.settings.environment);
         let bearer = Zeroizing::new(format!("Bearer {token}"));
         let mut bearer = HeaderValue::from_str(&bearer).map_err(|_| {
             SourceError::Invalid(format!(
@@ -343,6 +346,7 @@ impl Infisical {
     /// A write with the machine identity, with the token handling of `fetch_with`.
     async fn write_with(
         &self,
+        entry: &str,
         folder: &str,
         client_id: &str,
         client_secret: &str,
@@ -352,14 +356,14 @@ impl Infisical {
         let creds = creds_hash(client_id, client_secret);
         let mut cached = self.login.lock().await;
         if let Some(c) = cached.as_ref().filter(|c| c.usable(&creds)) {
-            match self.write_roster(folder, &c.token, signed).await {
+            match self.write_signed(entry, folder, &c.token, signed).await {
                 Err(SourceError::Denied(_)) => {}
                 done => return done,
             }
         }
         *cached = None;
         let token = self.log_in(&url, client_id, client_secret, creds).await?;
-        let done = self.write_roster(folder, &token.token, signed).await;
+        let done = self.write_signed(entry, folder, &token.token, signed).await;
         if !matches!(done, Err(SourceError::Denied(_))) {
             *cached = Some(token);
         }
@@ -473,10 +477,12 @@ fn shared_entries(
     collect_entries(raw)
 }
 
-/// Whether `collect_entries` skips `name`: the policy or roster key, or not a variable name.
+/// Whether `collect_entries` skips `name`: the policy, roster or kit key, or not a variable
+/// name.
 fn skipped(name: &str) -> bool {
     name.eq_ignore_ascii_case(POLICY_ENTRY)
         || name.eq_ignore_ascii_case(ROSTER_ENTRY)
+        || name.eq_ignore_ascii_case(KIT_ENTRY)
         || check_variable_name(name).is_err()
 }
 
@@ -523,13 +529,29 @@ impl Source for Infisical {
     }
 
     async fn publish_roster(&self, creds: &SourceCreds, signed: &str) -> Result<(), PublishError> {
+        self.publish(ROSTER_ENTRY, creds, signed).await
+    }
+
+    async fn publish_kit(&self, creds: &SourceCreds, signed: &str) -> Result<(), PublishError> {
+        self.publish(KIT_ENTRY, creds, signed).await
+    }
+}
+
+impl Infisical {
+    /// Writes `signed` as `entry` with the machine identity.
+    async fn publish(
+        &self,
+        entry: &str,
+        creds: &SourceCreds,
+        signed: &str,
+    ) -> Result<(), PublishError> {
         let folder = policy_folder(&folder_path(&self.settings.secret_path)?);
         match creds {
             SourceCreds::Machine {
                 client_id,
                 client_secret,
             } if !client_id.is_empty() && !client_secret.is_empty() => Ok(self
-                .write_with(&folder, client_id, client_secret, signed)
+                .write_with(entry, &folder, client_id, client_secret, signed)
                 .await?),
             _ => Err(SourceError::Invalid(
                 "this org's Infisical signs in with a machine identity, so it needs a client id \

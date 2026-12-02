@@ -301,6 +301,7 @@ impl Scripted {
             policy: signed.to_string(),
             roster: None,
             roster_note: None,
+            kit: None,
         }));
     }
 
