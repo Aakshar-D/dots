@@ -31,6 +31,7 @@ import { ChatGptAccount } from "./ChatGptAccount";
 import { Accounts } from "./Accounts";
 import { PhoneSection } from "./PhoneSection";
 import { ProfileSection } from "./ProfileSection";
+import { KitSection } from "@/screens/kit/KitSection";
 import { UpdatesSection } from "@/screens/UpdatesSection";
 import { UsageCountsSection } from "@/screens/UsageCountsSection";
 import { VoiceSection } from "@/screens/VoiceSection";
@@ -453,6 +454,8 @@ function Form({
     account: (
       <>
         <ProfileSection />
+
+        <KitSection />
 
         <ChatGptAccount />
 

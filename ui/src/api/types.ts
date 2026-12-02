@@ -2411,6 +2411,124 @@ export const AgentImport = z.strictObject({
   created: z.array(Dot),
   failed: z.array(z.strictObject({ path: z.string(), reason: z.string() })),
 });
+// An account's kit (account kit spec §3): what an admin shares with everyone. It holds no
+// value of a variable, no sign-in and no folder of a PC.
+export const KitPluginFrom = z.discriminatedUnion("kind", [
+  z.strictObject({ kind: z.literal("repo"), source: z.string(), commit: z.string() }),
+  z.strictObject({
+    kind: z.literal("marketplace"),
+    plugin: z.string(),
+    marketplace: z.string(),
+    source: z.string().optional(),
+    version: z.string().optional(),
+  }),
+]);
+export const KitServer = z.discriminatedUnion("transport", [
+  z.strictObject({
+    transport: z.literal("stdio"),
+    command: z.string(),
+    args: z.array(z.string()),
+    env: z.record(z.string(), z.string()),
+  }),
+  z.strictObject({
+    transport: z.literal("http"),
+    url: z.string(),
+    headers: z.record(z.string(), z.string()),
+  }),
+]);
+export const KitContext = z.strictObject({
+  name: z.string(),
+  required: z.boolean(),
+  text: z.string(),
+});
+export const KitVariable = z.strictObject({ name: z.string(), note: z.string() });
+export const Kit = z.strictObject({
+  v: z.number(),
+  org_id: z.string(),
+  issued_at: z.string(),
+  seq: z.number(),
+  skills: z.array(
+    z.strictObject({
+      name: z.string(),
+      required: z.boolean(),
+      files: z.record(z.string(), z.string()),
+    }),
+  ),
+  plugins: z.array(
+    z.strictObject({
+      name: z.string(),
+      required: z.boolean(),
+      from: KitPluginFrom,
+      hooks: z.boolean(),
+    }),
+  ),
+  apps: z.array(z.strictObject({ name: z.string(), required: z.boolean(), server: KitServer })),
+  context: z.array(KitContext),
+  env: z.array(KitVariable),
+  // A sol as a sol file holds one.
+  sols: z.array(z.strictObject({ name: z.string(), sol: z.unknown() })),
+});
+export const KitLeakKind = z.enum([
+  "secret",
+  "home_folder",
+  "install_id",
+  "user_name",
+  "computer_name",
+  "email",
+]);
+// One thing a kit would give away. `shown` of a secret says only what kind it reads as.
+export const KitLeak = z.strictObject({
+  place: z.string(),
+  kind: KitLeakKind,
+  shown: z.string(),
+  // Nothing lets it through: it must be taken out.
+  blocks: z.boolean(),
+  allowed: z.boolean(),
+});
+export const KitDraft = z.strictObject({
+  kit: Kit,
+  bytes: z.number(),
+  leaks: z.array(KitLeak),
+  notes: z.array(z.string()),
+  problems: z.array(z.string()),
+});
+export const KitSaved = z.strictObject({
+  org_id: z.string(),
+  seq: z.number(),
+  hash: z.string(),
+  // The fingerprint of the Sage ID that signed: what the admin reads to a member.
+  signer: z.string(),
+});
+export const KitOfferState = z.enum(["new", "same", "newer", "older"]);
+export const KitOffer = z.strictObject({
+  kit: Kit,
+  hash: z.string(),
+  signer_key: z.string(),
+  signer_fingerprint: z.string(),
+  // What the signer calls themselves. It proves nothing.
+  signer_name: z.string(),
+  trusted: z.boolean(),
+  other_signers: z.array(z.strictObject({ fingerprint: z.string(), name: z.string() })),
+  last_seq: nullable(z.number()),
+  state: KitOfferState,
+  // Code that would run on this PC, allowed by `key`.
+  code: z.array(
+    z.strictObject({ key: z.string(), kind: z.string(), name: z.string(), what: z.string() }),
+  ),
+});
+export const KitItemNote = z.strictObject({
+  kind: z.string(),
+  name: z.string(),
+  why: z.string(),
+});
+export const KitInstalled = z.strictObject({
+  org_id: z.string(),
+  seq: z.number(),
+  installed: z.array(KitItemNote),
+  waiting: z.array(KitItemNote),
+  skipped: z.array(KitItemNote),
+  missing_variables: z.array(z.string()),
+});
 // Whether the environment of Dots sets a variable. Never its value.
 export const EnvVariable = z.strictObject({ name: z.string(), set: z.boolean() });
 export const EntryKind = z.enum(["plain", "secret"]);
@@ -3412,6 +3530,35 @@ export type InstalledPlugin = z.infer<typeof InstalledPlugin>;
 export type AgentSourceKind = z.infer<typeof AgentSourceKind>;
 export type ScannedAgent = z.infer<typeof ScannedAgent>;
 export type AgentImport = z.infer<typeof AgentImport>;
+export type Kit = z.infer<typeof Kit>;
+export type KitContext = z.infer<typeof KitContext>;
+export type KitVariable = z.infer<typeof KitVariable>;
+export type KitLeak = z.infer<typeof KitLeak>;
+export type KitDraft = z.infer<typeof KitDraft>;
+export type KitSaved = z.infer<typeof KitSaved>;
+export type KitOffer = z.infer<typeof KitOffer>;
+export type KitItemNote = z.infer<typeof KitItemNote>;
+export type KitInstalled = z.infer<typeof KitInstalled>;
+// What an admin picked for a kit: Library items by name, sols by id.
+export type KitPick = { name: string; required: boolean };
+export type KitPicks = {
+  org_id: string;
+  skills: KitPick[];
+  plugins: (KitPick & { repo: { source: string; commit: string } | null })[];
+  apps: KitPick[];
+  context: KitContext[];
+  env: KitVariable[];
+  sols: string[];
+  // The names of this PC the admin lets through, each as the draft showed it.
+  allowed: { place: string; kind: KitLeak["kind"]; shown: string }[];
+};
+// The person's yes to a kit they were shown.
+export type KitAnswer = {
+  hash: string;
+  signer_key: string;
+  trust_signer: boolean;
+  run: string[];
+};
 export type EnvVariable = z.infer<typeof EnvVariable>;
 export type EntryKind = z.infer<typeof EntryKind>;
 export type EnvEntry = z.infer<typeof EnvEntry>;

@@ -8,7 +8,10 @@ use std::collections::BTreeMap;
 use dots_core::accounts::api_keys::{ApiKeyView, CreatedApiKey};
 use dots_core::accounts::edit::RosterEdit;
 use dots_core::accounts::{
-    CurrentScope, DotAccess, Identity, Membership, Refusals, Role, WorkspaceRole, WorkspaceView,
+    CodeItem, CurrentScope, DotAccess, DraftLeak, Identity, ItemNote, Kit, KitApp, KitContext,
+    KitDraft, KitInstalled, KitOffer, KitPlugin, KitSaved, KitServer, KitSkill, KitSol,
+    KitVariable, KnownSigner, LeakKind, Membership, OfferState, PluginFrom, Refusals, Role,
+    WorkspaceRole, WorkspaceView,
 };
 use dots_core::browser::BrowserStatus;
 use dots_core::checkpoint::{
@@ -1887,6 +1890,87 @@ pub fn samples() -> Value {
             path: "C:/Users/u/.claude/agents/empty.md".into(),
             reason: "it has no instructions".into(),
         }],
+    });
+    samples["KitDraft"] = to(KitDraft {
+        kit: sample_kit(),
+        bytes: 2048,
+        leaks: vec![
+            DraftLeak {
+                place: "context house-rules".into(),
+                kind: LeakKind::UserName,
+                shown: "asha".into(),
+                blocks: false,
+                allowed: true,
+            },
+            DraftLeak {
+                place: "skill release-notes, file SKILL.md".into(),
+                kind: LeakKind::Secret,
+                shown: "a GitHub token".into(),
+                blocks: true,
+                allowed: false,
+            },
+        ],
+        notes: vec!["The file carries your Sage ID.".into()],
+        problems: vec!["the Library has no skill named gone".into()],
+    });
+    samples["KitSaved"] = to(KitSaved {
+        org_id: "acme-eng".into(),
+        seq: 3,
+        hash: "9f2c".repeat(16),
+        signer: "A1B2 C3D4 E5F6 0718".into(),
+    });
+    samples["KitOffer"] = to(KitOffer {
+        kit: sample_kit(),
+        hash: "9f2c".repeat(16),
+        signer_key: "RWQf6LRCGA9i53mlYecO4IzT51TGPpvWucNSCh1CBM0QTaLn73Y7GFO3".into(),
+        signer_fingerprint: "A1B2 C3D4 E5F6 0718".into(),
+        signer_name: "Asha Rao".into(),
+        trusted: false,
+        other_signers: vec![KnownSigner {
+            fingerprint: "0F1E 2D3C 4B5A 6978".into(),
+            name: "Ben".into(),
+        }],
+        last_seq: Some(2),
+        state: OfferState::Newer,
+        code: vec![CodeItem {
+            key: "app:files".into(),
+            kind: "app".into(),
+            name: "files".into(),
+            what: "starts the program: npx -y @acme/files-mcp".into(),
+        }],
+    });
+    samples["KitOfferFirst"] = to(KitOffer {
+        kit: Kit::new("acme-eng", "2026-12-02T09:00:00Z"),
+        hash: "9f2c".repeat(16),
+        signer_key: "RWQf6LRCGA9i53mlYecO4IzT51TGPpvWucNSCh1CBM0QTaLn73Y7GFO3".into(),
+        signer_fingerprint: "A1B2 C3D4 E5F6 0718".into(),
+        signer_name: String::new(),
+        trusted: true,
+        other_signers: vec![],
+        last_seq: None,
+        state: OfferState::New,
+        code: vec![],
+    });
+    let item_note = |kind: &str, name: &str, why: &str| ItemNote {
+        kind: kind.into(),
+        name: name.into(),
+        why: why.into(),
+    };
+    samples["KitInstalled"] = to(KitInstalled {
+        org_id: "acme-eng".into(),
+        seq: 3,
+        installed: vec![item_note("skill", "release-notes", "")],
+        waiting: vec![item_note(
+            "app",
+            "files",
+            "it starts a program on this PC; allow it by name to install it",
+        )],
+        skipped: vec![item_note(
+            "sol",
+            "reviewer",
+            "you already have one of that name; yours was left as it is",
+        )],
+        missing_variables: vec!["GITHUB_TOKEN".into()],
     });
     samples["RunNotDelivered"] = to(run_not_delivered());
     samples["RunWaiting"] = to(run_waiting());
@@ -4091,6 +4175,87 @@ fn edit_outcomes() -> Vec<EditOutcome> {
             draft: draft_view(),
         },
     ]
+}
+
+/// A kit with one item of each kind, both kinds of plugin and both kinds of app.
+fn sample_kit() -> Kit {
+    let mut kit = Kit::new("acme-eng", "2026-12-02T09:00:00Z");
+    kit.seq = 3;
+    kit.skills = vec![KitSkill {
+        name: "release-notes".into(),
+        required: true,
+        files: [("SKILL.md".to_string(), "Write them short.".to_string())].into(),
+    }];
+    kit.plugins = vec![
+        KitPlugin {
+            name: "house-tools".into(),
+            required: false,
+            from: PluginFrom::Repo {
+                source: "https://github.com/acme/house-tools".into(),
+                commit: "0123456789abcdef0123456789abcdef01234567".into(),
+            },
+            hooks: true,
+        },
+        KitPlugin {
+            name: "code-review".into(),
+            required: false,
+            from: PluginFrom::Marketplace {
+                plugin: "code-review".into(),
+                marketplace: "claude-plugins-official".into(),
+                source: Some("https://github.com/anthropics/claude-plugins-official".into()),
+                version: Some("1.4.0".into()),
+            },
+            hooks: false,
+        },
+        KitPlugin {
+            name: "bare".into(),
+            required: false,
+            from: PluginFrom::Marketplace {
+                plugin: "bare".into(),
+                marketplace: "claude-plugins-official".into(),
+                source: None,
+                version: None,
+            },
+            hooks: false,
+        },
+    ];
+    kit.apps = vec![
+        KitApp {
+            name: "github".into(),
+            required: true,
+            server: KitServer::Http {
+                url: "https://api.githubcopilot.com/mcp".into(),
+                headers: [(
+                    "Authorization".to_string(),
+                    "Bearer ${GITHUB_TOKEN}".to_string(),
+                )]
+                .into(),
+            },
+        },
+        KitApp {
+            name: "files".into(),
+            required: false,
+            server: KitServer::Stdio {
+                command: "npx".into(),
+                args: vec!["-y".into(), "@acme/files-mcp".into()],
+                env: [("FILES_KEY".to_string(), "${FILES_KEY}".to_string())].into(),
+            },
+        },
+    ];
+    kit.context = vec![KitContext {
+        name: "house-rules".into(),
+        required: true,
+        text: "Ask before a deploy.".into(),
+    }];
+    kit.env = vec![KitVariable {
+        name: "GITHUB_TOKEN".into(),
+        note: "A token of your own GitHub account.".into(),
+    }];
+    kit.sols = vec![KitSol {
+        name: "reviewer".into(),
+        sol: dots_core::sol_file::to_file(&dot().spec)["sol"].clone(),
+    }];
+    kit
 }
 
 /// An agent of each source, one with warnings, one already a dot, one that can't be read and

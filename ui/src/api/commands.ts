@@ -187,6 +187,15 @@ export const commands = {
     orgId: string | null = null,
     workspaceId: string | null = null,
   ) => call(T.AgentImport, "import_claude_agents", { paths, picked, orgId, workspaceId }),
+  /// The kit the picks make, with its problems and what it would give away of this PC.
+  kitDraft: (picks: T.KitPicks) => call(T.KitDraft, "kit_draft", { picks }),
+  /// Signs the kit the picks make and writes it to the kit file `path`.
+  kitSave: (picks: T.KitPicks, path: string) => call(T.KitSaved, "kit_save", { picks, path }),
+  /// The kit file `path` as the person is shown it. Nothing is installed.
+  kitOpen: (path: string) => call(T.KitOffer, "kit_open", { path }),
+  /// Installs the kit file `path` after the person's yes.
+  kitInstall: (path: string, answer: T.KitAnswer) =>
+    call(T.KitInstalled, "kit_install", { path, answer }),
   /// Writes the sol to the file `path`, to keep or to import into Sage elsewhere.
   exportDot: (id: string, path: string) => call(nothing, "export_dot", { id, path }),
   /// Asks the setup agent for the setup view `id`: its questions, or a checked proposal. A newer

@@ -1127,6 +1127,10 @@
     "scan_claude_agents",
     "import_claude_agents",
     "export_dot",
+    "kit_draft",
+    "kit_save",
+    "kit_open",
+    "kit_install",
     "setup_ask",
     "setup_cancel",
     "setup_apply",
@@ -4635,6 +4639,659 @@
       "title": "Expenses"
     }
   ],
+  "KitDraft": {
+    "bytes": 2048,
+    "kit": {
+      "apps": [
+        {
+          "name": "github",
+          "required": true,
+          "server": {
+            "headers": {
+              "Authorization": "Bearer ${GITHUB_TOKEN}"
+            },
+            "transport": "http",
+            "url": "https://api.githubcopilot.com/mcp"
+          }
+        },
+        {
+          "name": "files",
+          "required": false,
+          "server": {
+            "args": [
+              "-y",
+              "@acme/files-mcp"
+            ],
+            "command": "npx",
+            "env": {
+              "FILES_KEY": "${FILES_KEY}"
+            },
+            "transport": "stdio"
+          }
+        }
+      ],
+      "context": [
+        {
+          "name": "house-rules",
+          "required": true,
+          "text": "Ask before a deploy."
+        }
+      ],
+      "env": [
+        {
+          "name": "GITHUB_TOKEN",
+          "note": "A token of your own GitHub account."
+        }
+      ],
+      "issued_at": "2026-12-02T09:00:00Z",
+      "org_id": "acme-eng",
+      "plugins": [
+        {
+          "from": {
+            "commit": "0123456789abcdef0123456789abcdef01234567",
+            "kind": "repo",
+            "source": "https://github.com/acme/house-tools"
+          },
+          "hooks": true,
+          "name": "house-tools",
+          "required": false
+        },
+        {
+          "from": {
+            "kind": "marketplace",
+            "marketplace": "claude-plugins-official",
+            "plugin": "code-review",
+            "source": "https://github.com/anthropics/claude-plugins-official",
+            "version": "1.4.0"
+          },
+          "hooks": false,
+          "name": "code-review",
+          "required": false
+        },
+        {
+          "from": {
+            "kind": "marketplace",
+            "marketplace": "claude-plugins-official",
+            "plugin": "bare"
+          },
+          "hooks": false,
+          "name": "bare",
+          "required": false
+        }
+      ],
+      "seq": 3,
+      "skills": [
+        {
+          "files": {
+            "SKILL.md": "Write them short."
+          },
+          "name": "release-notes",
+          "required": true
+        }
+      ],
+      "sols": [
+        {
+          "name": "reviewer",
+          "sol": {
+            "approval_wait_secs": 240,
+            "browser": false,
+            "check_results": true,
+            "context_rules": {
+              "clear_at": 75,
+              "compact_at": 50,
+              "enabled": true
+            },
+            "enabled": true,
+            "endpoint_url": null,
+            "engine": "claude",
+            "instructions": "Run the tests and summarize failures.",
+            "making": {
+              "on": false,
+              "per_run": 3,
+              "total": 10
+            },
+            "max_turns": 40,
+            "model": "sonnet",
+            "name": "nightly-tests",
+            "policy": {
+              "ask_send_delete": true,
+              "default": "ask",
+              "mcp_default": "ask",
+              "preset": "sandboxed",
+              "rules": [
+                {
+                  "action": "allow",
+                  "tool": "Read"
+                },
+                {
+                  "action": "allow",
+                  "tool": "LS"
+                },
+                {
+                  "action": "allow",
+                  "tool": "Glob"
+                },
+                {
+                  "action": "allow",
+                  "tool": "Grep"
+                },
+                {
+                  "action": "allow",
+                  "tool": "Write(./**)"
+                },
+                {
+                  "action": "allow",
+                  "tool": "Edit(./**)"
+                },
+                {
+                  "action": "allow",
+                  "tool": "Bash(git status:*)"
+                },
+                {
+                  "action": "allow",
+                  "tool": "Bash(git diff:*)"
+                },
+                {
+                  "action": "allow",
+                  "tool": "Bash(git add:*)"
+                },
+                {
+                  "action": "deny",
+                  "tool": "Write(**/.git/**)"
+                },
+                {
+                  "action": "deny",
+                  "tool": "Write(**/.git)"
+                },
+                {
+                  "action": "deny",
+                  "tool": "Edit(**/.git/**)"
+                },
+                {
+                  "action": "deny",
+                  "tool": "Edit(**/.git)"
+                },
+                {
+                  "action": "deny",
+                  "tool": "Write(**/.claude/**)"
+                },
+                {
+                  "action": "deny",
+                  "tool": "Write(**/.claude)"
+                },
+                {
+                  "action": "deny",
+                  "tool": "Edit(**/.claude/**)"
+                },
+                {
+                  "action": "deny",
+                  "tool": "Edit(**/.claude)"
+                },
+                {
+                  "action": "allow",
+                  "tool": "Skill"
+                },
+                {
+                  "action": "allow",
+                  "tool": "Context"
+                },
+                {
+                  "action": "allow",
+                  "tool": "Notify"
+                },
+                {
+                  "action": "allow",
+                  "tool": "Ask"
+                },
+                {
+                  "action": "allow",
+                  "tool": "FollowUp"
+                },
+                {
+                  "action": "allow",
+                  "tool": "Memory"
+                },
+                {
+                  "action": "ask",
+                  "tool": "Workflow"
+                },
+                {
+                  "action": "allow",
+                  "tool": "App"
+                },
+                {
+                  "action": "allow",
+                  "tool": "ProposeApp"
+                },
+                {
+                  "action": "allow",
+                  "tool": "Instructions"
+                },
+                {
+                  "action": "allow",
+                  "tool": "MakeDots"
+                }
+              ]
+            },
+            "quiet_limit_secs": null,
+            "schedule": {
+              "catch_up": false,
+              "rule": {
+                "expr": "0 0 2 * * *",
+                "kind": "cron"
+              },
+              "until": null
+            },
+            "spend_cap": {
+              "daily_tokens": null,
+              "daily_usd": 2.0
+            },
+            "timeout_secs": 1800,
+            "use_global_instructions": true,
+            "use_graph": true,
+            "use_user_settings": false,
+            "uses": {
+              "apps": [
+                "projects"
+              ],
+              "context": [
+                "company"
+              ],
+              "mcp_servers": [
+                "github"
+              ],
+              "plugins": [
+                "pdf-tools"
+              ],
+              "skills": [
+                "pdf"
+              ]
+            },
+            "variables": {},
+            "workdir": "",
+            "workspace_mode": "worktree"
+          }
+        }
+      ],
+      "v": 1
+    },
+    "leaks": [
+      {
+        "allowed": true,
+        "blocks": false,
+        "kind": "user_name",
+        "place": "context house-rules",
+        "shown": "asha"
+      },
+      {
+        "allowed": false,
+        "blocks": true,
+        "kind": "secret",
+        "place": "skill release-notes, file SKILL.md",
+        "shown": "a GitHub token"
+      }
+    ],
+    "notes": [
+      "The file carries your Sage ID."
+    ],
+    "problems": [
+      "the Library has no skill named gone"
+    ]
+  },
+  "KitInstalled": {
+    "installed": [
+      {
+        "kind": "skill",
+        "name": "release-notes",
+        "why": ""
+      }
+    ],
+    "missing_variables": [
+      "GITHUB_TOKEN"
+    ],
+    "org_id": "acme-eng",
+    "seq": 3,
+    "skipped": [
+      {
+        "kind": "sol",
+        "name": "reviewer",
+        "why": "you already have one of that name; yours was left as it is"
+      }
+    ],
+    "waiting": [
+      {
+        "kind": "app",
+        "name": "files",
+        "why": "it starts a program on this PC; allow it by name to install it"
+      }
+    ]
+  },
+  "KitOffer": {
+    "code": [
+      {
+        "key": "app:files",
+        "kind": "app",
+        "name": "files",
+        "what": "starts the program: npx -y @acme/files-mcp"
+      }
+    ],
+    "hash": "9f2c9f2c9f2c9f2c9f2c9f2c9f2c9f2c9f2c9f2c9f2c9f2c9f2c9f2c9f2c9f2c",
+    "kit": {
+      "apps": [
+        {
+          "name": "github",
+          "required": true,
+          "server": {
+            "headers": {
+              "Authorization": "Bearer ${GITHUB_TOKEN}"
+            },
+            "transport": "http",
+            "url": "https://api.githubcopilot.com/mcp"
+          }
+        },
+        {
+          "name": "files",
+          "required": false,
+          "server": {
+            "args": [
+              "-y",
+              "@acme/files-mcp"
+            ],
+            "command": "npx",
+            "env": {
+              "FILES_KEY": "${FILES_KEY}"
+            },
+            "transport": "stdio"
+          }
+        }
+      ],
+      "context": [
+        {
+          "name": "house-rules",
+          "required": true,
+          "text": "Ask before a deploy."
+        }
+      ],
+      "env": [
+        {
+          "name": "GITHUB_TOKEN",
+          "note": "A token of your own GitHub account."
+        }
+      ],
+      "issued_at": "2026-12-02T09:00:00Z",
+      "org_id": "acme-eng",
+      "plugins": [
+        {
+          "from": {
+            "commit": "0123456789abcdef0123456789abcdef01234567",
+            "kind": "repo",
+            "source": "https://github.com/acme/house-tools"
+          },
+          "hooks": true,
+          "name": "house-tools",
+          "required": false
+        },
+        {
+          "from": {
+            "kind": "marketplace",
+            "marketplace": "claude-plugins-official",
+            "plugin": "code-review",
+            "source": "https://github.com/anthropics/claude-plugins-official",
+            "version": "1.4.0"
+          },
+          "hooks": false,
+          "name": "code-review",
+          "required": false
+        },
+        {
+          "from": {
+            "kind": "marketplace",
+            "marketplace": "claude-plugins-official",
+            "plugin": "bare"
+          },
+          "hooks": false,
+          "name": "bare",
+          "required": false
+        }
+      ],
+      "seq": 3,
+      "skills": [
+        {
+          "files": {
+            "SKILL.md": "Write them short."
+          },
+          "name": "release-notes",
+          "required": true
+        }
+      ],
+      "sols": [
+        {
+          "name": "reviewer",
+          "sol": {
+            "approval_wait_secs": 240,
+            "browser": false,
+            "check_results": true,
+            "context_rules": {
+              "clear_at": 75,
+              "compact_at": 50,
+              "enabled": true
+            },
+            "enabled": true,
+            "endpoint_url": null,
+            "engine": "claude",
+            "instructions": "Run the tests and summarize failures.",
+            "making": {
+              "on": false,
+              "per_run": 3,
+              "total": 10
+            },
+            "max_turns": 40,
+            "model": "sonnet",
+            "name": "nightly-tests",
+            "policy": {
+              "ask_send_delete": true,
+              "default": "ask",
+              "mcp_default": "ask",
+              "preset": "sandboxed",
+              "rules": [
+                {
+                  "action": "allow",
+                  "tool": "Read"
+                },
+                {
+                  "action": "allow",
+                  "tool": "LS"
+                },
+                {
+                  "action": "allow",
+                  "tool": "Glob"
+                },
+                {
+                  "action": "allow",
+                  "tool": "Grep"
+                },
+                {
+                  "action": "allow",
+                  "tool": "Write(./**)"
+                },
+                {
+                  "action": "allow",
+                  "tool": "Edit(./**)"
+                },
+                {
+                  "action": "allow",
+                  "tool": "Bash(git status:*)"
+                },
+                {
+                  "action": "allow",
+                  "tool": "Bash(git diff:*)"
+                },
+                {
+                  "action": "allow",
+                  "tool": "Bash(git add:*)"
+                },
+                {
+                  "action": "deny",
+                  "tool": "Write(**/.git/**)"
+                },
+                {
+                  "action": "deny",
+                  "tool": "Write(**/.git)"
+                },
+                {
+                  "action": "deny",
+                  "tool": "Edit(**/.git/**)"
+                },
+                {
+                  "action": "deny",
+                  "tool": "Edit(**/.git)"
+                },
+                {
+                  "action": "deny",
+                  "tool": "Write(**/.claude/**)"
+                },
+                {
+                  "action": "deny",
+                  "tool": "Write(**/.claude)"
+                },
+                {
+                  "action": "deny",
+                  "tool": "Edit(**/.claude/**)"
+                },
+                {
+                  "action": "deny",
+                  "tool": "Edit(**/.claude)"
+                },
+                {
+                  "action": "allow",
+                  "tool": "Skill"
+                },
+                {
+                  "action": "allow",
+                  "tool": "Context"
+                },
+                {
+                  "action": "allow",
+                  "tool": "Notify"
+                },
+                {
+                  "action": "allow",
+                  "tool": "Ask"
+                },
+                {
+                  "action": "allow",
+                  "tool": "FollowUp"
+                },
+                {
+                  "action": "allow",
+                  "tool": "Memory"
+                },
+                {
+                  "action": "ask",
+                  "tool": "Workflow"
+                },
+                {
+                  "action": "allow",
+                  "tool": "App"
+                },
+                {
+                  "action": "allow",
+                  "tool": "ProposeApp"
+                },
+                {
+                  "action": "allow",
+                  "tool": "Instructions"
+                },
+                {
+                  "action": "allow",
+                  "tool": "MakeDots"
+                }
+              ]
+            },
+            "quiet_limit_secs": null,
+            "schedule": {
+              "catch_up": false,
+              "rule": {
+                "expr": "0 0 2 * * *",
+                "kind": "cron"
+              },
+              "until": null
+            },
+            "spend_cap": {
+              "daily_tokens": null,
+              "daily_usd": 2.0
+            },
+            "timeout_secs": 1800,
+            "use_global_instructions": true,
+            "use_graph": true,
+            "use_user_settings": false,
+            "uses": {
+              "apps": [
+                "projects"
+              ],
+              "context": [
+                "company"
+              ],
+              "mcp_servers": [
+                "github"
+              ],
+              "plugins": [
+                "pdf-tools"
+              ],
+              "skills": [
+                "pdf"
+              ]
+            },
+            "variables": {},
+            "workdir": "",
+            "workspace_mode": "worktree"
+          }
+        }
+      ],
+      "v": 1
+    },
+    "last_seq": 2,
+    "other_signers": [
+      {
+        "fingerprint": "0F1E 2D3C 4B5A 6978",
+        "name": "Ben"
+      }
+    ],
+    "signer_fingerprint": "A1B2 C3D4 E5F6 0718",
+    "signer_key": "RWQf6LRCGA9i53mlYecO4IzT51TGPpvWucNSCh1CBM0QTaLn73Y7GFO3",
+    "signer_name": "Asha Rao",
+    "state": "newer",
+    "trusted": false
+  },
+  "KitOfferFirst": {
+    "code": [],
+    "hash": "9f2c9f2c9f2c9f2c9f2c9f2c9f2c9f2c9f2c9f2c9f2c9f2c9f2c9f2c9f2c9f2c",
+    "kit": {
+      "apps": [],
+      "context": [],
+      "env": [],
+      "issued_at": "2026-12-02T09:00:00Z",
+      "org_id": "acme-eng",
+      "plugins": [],
+      "seq": 1,
+      "skills": [],
+      "sols": [],
+      "v": 1
+    },
+    "last_seq": null,
+    "other_signers": [],
+    "signer_fingerprint": "A1B2 C3D4 E5F6 0718",
+    "signer_key": "RWQf6LRCGA9i53mlYecO4IzT51TGPpvWucNSCh1CBM0QTaLn73Y7GFO3",
+    "signer_name": "",
+    "state": "new",
+    "trusted": true
+  },
+  "KitSaved": {
+    "hash": "9f2c9f2c9f2c9f2c9f2c9f2c9f2c9f2c9f2c9f2c9f2c9f2c9f2c9f2c9f2c9f2c",
+    "org_id": "acme-eng",
+    "seq": 3,
+    "signer": "A1B2 C3D4 E5F6 0718"
+  },
   "LibraryConfig": [
     {
       "config": {

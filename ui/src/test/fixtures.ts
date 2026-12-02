@@ -71,6 +71,13 @@ export const sample = {
   watchers: T.Watcher.array().parse(contract.Watcher),
   /// This install's Dots ID, with a name and email set.
   identity: T.Identity.parse(contract.Identity),
+  /// A kit's draft with a name let through and a secret that blocks; a saved kit; a kit file
+  /// from a signer who is new, with code to allow; one from a trusted signer; an install's report.
+  kitDraft: T.KitDraft.parse(contract.KitDraft),
+  kitSaved: T.KitSaved.parse(contract.KitSaved),
+  kitOffer: T.KitOffer.parse(contract.KitOffer),
+  kitOfferFirst: T.KitOffer.parse(contract.KitOfferFirst),
+  kitInstalled: T.KitInstalled.parse(contract.KitInstalled),
   /// Personal's default workspace.
   scope: T.CurrentScope.parse(contract.CurrentScope),
   /// Acme Engineering (OpenBao) in each status but pending, then Design (SOPS), pending.
