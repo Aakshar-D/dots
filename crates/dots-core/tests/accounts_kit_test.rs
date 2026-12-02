@@ -516,9 +516,9 @@ fn plain_words_about_secrets_are_not_secrets() {
 
 fn device() -> Device {
     Device {
-        user_name: "shrad".into(),
-        computer_name: "LOQ-15".into(),
-        home: "C:\\Users\\shrad".into(),
+        user_name: "asha".into(),
+        computer_name: "BLUE-PC7".into(),
+        home: "C:\\Users\\asha".into(),
         install_id: "0b6f1c1e-77aa-4c0e-9d0b-2f7f8a1c5e11".into(),
         email: "admin@acme.com".into(),
     }
@@ -536,26 +536,26 @@ fn what_the_admins_pc_would_give_away_is_found() {
         kinds
     };
     assert_eq!(
-        kinds("Open C:\\Users\\shrad\\OneDrive\\Documents\\repo first."),
+        kinds("Open C:\\Users\\asha\\OneDrive\\Documents\\repo first."),
         [LeakKind::HomeFolder, LeakKind::UserName]
     );
     assert_eq!(
-        kinds("c:/users/SHRAD/x"),
+        kinds("c:/users/ASHA/x"),
         [LeakKind::HomeFolder, LeakKind::UserName]
     );
     // Another person's home folder is as much a detail of one PC.
     assert_eq!(kinds("cd /home/aakshar/work"), [LeakKind::HomeFolder]);
     assert_eq!(kinds("/Users/aakshar/work"), [LeakKind::HomeFolder]);
-    assert_eq!(kinds("Runs on LOQ-15 only."), [LeakKind::ComputerName]);
+    assert_eq!(kinds("Runs on BLUE-PC7 only."), [LeakKind::ComputerName]);
     assert_eq!(
         kinds("id 0B6F1C1E-77AA-4C0E-9D0B-2F7F8A1C5E11"),
         [LeakKind::InstallId]
     );
     assert_eq!(kinds("Write to Admin@Acme.com"), [LeakKind::Email]);
-    assert_eq!(kinds("github.com/shrad/tools"), [LeakKind::UserName]);
+    assert_eq!(kinds("github.com/asha/tools"), [LeakKind::UserName]);
     // Part of another word, a place to fill in, a folder of no one, an address.
     for text in [
-        "A shradda word and aloq-150.",
+        "A ashanti word and ablue-pc70.",
         "Open C:\\Users\\<you>\\Documents",
         "Open /home/$USER/work and C:\\Users\\%USERNAME%\\x",
         "C:\\Users\\Public\\Documents",
@@ -576,10 +576,10 @@ fn what_the_admins_pc_would_give_away_is_found() {
 #[test]
 fn leaks_name_the_place_and_say_which_block() {
     let mut kit = kit_json();
-    kit["skills"][0]["files"]["SKILL.md"] = json!("Run C:\\Users\\shrad\\tools\\go.ps1");
-    kit["context"][0]["text"] = json!("Ask shrad before a deploy.");
-    kit["sols"][0]["sol"]["workdir"] = json!("C:/Users/shrad/project");
-    kit["plugins"][0]["from"]["source"] = json!("https://github.com/shrad/house-tools");
+    kit["skills"][0]["files"]["SKILL.md"] = json!("Run C:\\Users\\asha\\tools\\go.ps1");
+    kit["context"][0]["text"] = json!("Ask asha before a deploy.");
+    kit["sols"][0]["sol"]["workdir"] = json!("C:/Users/asha/project");
+    kit["plugins"][0]["from"]["source"] = json!("https://github.com/asha/house-tools");
     let kit = parse_kit(&kit.to_string(), ORG).unwrap();
     let leaks = kit.leaks(&device());
     let at = |place: &str| -> Vec<LeakKind> {

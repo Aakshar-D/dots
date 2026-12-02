@@ -6,6 +6,7 @@ pub mod edit;
 pub mod guardrails;
 mod identity;
 pub mod kit;
+pub mod kit_make;
 mod membership;
 mod permissions;
 mod request;
@@ -27,6 +28,10 @@ pub use kit::{
     KitSkill, KitSol, KitVariable, Leak, LeakKind, PluginFrom, KIT_ENVELOPE_VERSION,
     KIT_FILE_SUFFIX, KIT_FILE_VERSION, KIT_VERSION, MAX_KIT_BYTES, MAX_KIT_FILE,
     MAX_KIT_FILE_BYTES, MAX_KIT_ITEMS, MAX_KIT_NOTE, MAX_SIGNER_NAME, MAX_SKILL_FILES,
+};
+pub use kit_make::{
+    draft_kit, read_skill_files, DraftLeak, KitDraft, KitInputs, KitPick, KitPicks, KitPluginPick,
+    KitRepo, KitSaved,
 };
 pub use membership::{Membership, NotMember};
 pub use permissions::{

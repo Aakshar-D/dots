@@ -2783,6 +2783,7 @@ export const RolePermission = z.enum([
   "manage_members",
   "manage_workspaces",
   "manage_guardrails",
+  "manage_kit",
   "sign_roster",
 ]);
 // One row of the table (`role_matrix`): the roles that have the permission, and a condition.

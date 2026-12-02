@@ -135,6 +135,20 @@ The owner's answer on 2026-12-02 to "which service holds your account's shared s
 - Every rule of §4 holds for a kit from a file. Without an account, `required` has nothing behind it but the member's own Sage, as roles do (accounts spec §11).
 - When the account later gets a source, the same signed kit is published there (§3) and the admins are the policy's.
 
+## 13. Making a kit (phase 3, core)
+
+`Runtime::kit_draft(picks)` and `Runtime::kit_save(picks, path)`.
+
+- Picks name things, they hold none: Library items by name, sols by id, context and variable notes as the admin typed them, and the leaks the admin let through.
+- A skill gives the text files of its folder under its Library name: at most 24 files of 64 KiB, six folders deep, no link followed, `.git` left out. The folder's own path is never read into the kit.
+- An app gives its command, arguments, `${NAME}` references and headers. Its working folder is left out and the draft says so. An app that comes with a plugin is shared with the plugin.
+- A plugin picked from the installed Claude Code plugins is named by its marketplace; any other needs the repository and commit the admin gives. A plugin that is only a folder on the PC is refused with that reason.
+- A sol goes as a sol file does: no folder, no variables, switched off.
+- The draft lists every leak of §5 with whether it blocks. `kit_save` makes the draft again from the picks, so what a screen showed is never what gets signed, and refuses while a problem or an unanswered leak is left. The reason quotes nothing of the kit.
+- The saved file carries the admin's Sage ID and profile name, and the draft says so. It is read back as a member's Sage reads it before it is written.
+- For an account this PC joined, the role must have `ManageKit` (Owner, Admin). For an org id with no account behind it, anyone may make a file: who signed it is what a member trusts (§12).
+- `seq` is one more than the last kit this PC saved for the org id. Two admins who each save a kit must tell each other the number; the install part refuses an older one (known gap until kits live in a source).
+
 ## 10. Testing
 
 Phase 1, `tests/accounts_kit_test.rs`: a valid kit; who may sign; a changed text; another org; rollback; every rule of §4 with the paths, addresses and headers that must be refused; each kind of secret, in a skill, a context, a sol and a note, with the reason never quoting it; plain words about secrets that are not secrets; each device detail of §5, with stand-ins (`C:\Users\<you>`) and addresses (`api.github.com/users/x`) that are none.
