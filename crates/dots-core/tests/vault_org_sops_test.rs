@@ -247,6 +247,11 @@ const ROSTER: &str = "signed-roster-8c41: the SOPS source does not check it";
 /// every value): the checked-in fixtures have no roster, and are not regenerated. A roster of
 /// `""` is written as SOPS writes an empty text, in the clear.
 fn sealed(roster: Option<&str>) -> String {
+    sealed_with(roster, None)
+}
+
+/// `sealed`, with the account's kit under `kit` if there is one.
+fn sealed_with(roster: Option<&str>, kit: Option<&str>) -> String {
     type Cipher = AesGcm<Aes256, U32>;
     const LAST_MODIFIED: &str = "2026-10-29T08:00:00Z";
     let data_key = [7u8; 32];
@@ -277,6 +282,10 @@ fn sealed(roster: Option<&str>) -> String {
     let mut file = serde_json::Map::new();
     let api_key = leaf(API_KEY, "env:API_KEY:", 1);
     file.insert("env".into(), serde_json::json!({ "API_KEY": api_key }));
+    // Hashed where the sorted keys put it: after `env`, before `policy`.
+    if let Some(kit) = kit {
+        file.insert("kit".into(), leaf(kit, "kit:", 5).into());
+    }
     file.insert("policy".into(), leaf(POLICY, "policy:", 2).into());
     if let Some(roster) = roster {
         file.insert("roster".into(), leaf(roster, "roster:", 3).into());
@@ -321,6 +330,27 @@ async fn reads_roster_when_present() {
     assert_eq!(fetched.roster.as_deref(), Some(ROSTER));
     assert_eq!(fetched.policy, POLICY);
     assert_eq!(entries(&fetched), [("API_KEY", API_KEY)]);
+}
+
+#[tokio::test]
+async fn reads_kit_when_present() {
+    const KIT: &str = "signed-kit-3f7a: the SOPS source does not check it";
+    let dir = tempfile::tempdir().unwrap();
+    let file = write(&dir, &sealed_with(Some(ROSTER), Some(KIT)));
+    let fetched = local(&file).fetch(&mine()).await.unwrap();
+    assert_eq!(fetched.kit.as_deref(), Some(KIT));
+    assert_eq!(fetched.roster.as_deref(), Some(ROSTER));
+    assert_eq!(fetched.policy, POLICY);
+    // The kit is no variable.
+    assert_eq!(entries(&fetched), [("API_KEY", API_KEY)]);
+
+    // A file without one has none.
+    assert_eq!(open_sealed(Some(ROSTER)).await.unwrap().kit, None);
+    // One written in the clear is refused, as a member list is.
+    let dir = tempfile::tempdir().unwrap();
+    let file = write(&dir, &sealed_with(None, Some("")));
+    let e = local(&file).fetch(&mine()).await.unwrap_err();
+    assert!(matches!(e, SourceError::Invalid(_)), "{e:?}");
 }
 
 #[tokio::test]

@@ -37,6 +37,10 @@ pub const POLICY_ENTRY: &str = "DOTS_POLICY";
 /// entry.
 pub const ROSTER_ENTRY: &str = "DOTS_ROSTER";
 
+/// The key the account's signed kit is kept under (account kit spec §3). It is optional, and
+/// never an entry.
+pub const KIT_ENTRY: &str = "DOTS_KIT";
+
 /// How long one request to a source may take, from connecting to the last byte of its answer.
 pub const FETCH_TIMEOUT: Duration = Duration::from_secs(20);
 
@@ -58,9 +62,19 @@ pub trait Source: Send + Sync {
     ) -> std::result::Result<(), PublishError> {
         Err(PublishError::Unsupported)
     }
+
+    /// Writes the account's signed kit (`signed`, the whole text) to where `fetch` reads it
+    /// from (account kit spec §3). A source that can't be written from Dots keeps this default.
+    async fn publish_kit(
+        &self,
+        _creds: &SourceCreds,
+        _signed: &str,
+    ) -> std::result::Result<(), PublishError> {
+        Err(PublishError::Unsupported)
+    }
 }
 
-/// Why a member list could not be written to a source. The messages name the source and the
+/// Why a member list or a kit could not be written to a source. The messages name the source and the
 /// path, never the signed text or a token.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum PublishError {
@@ -99,6 +113,9 @@ pub struct Fetched {
     /// read DOTS_ROSTER at secret/dots/roster (HTTP 403)" from an ACL that grants only the
     /// entries and the policy (members spec §6.5). Shown only under a `required` policy.
     pub roster_note: Option<String>,
+    /// The account's signed kit, if the source holds one this person may read (account kit
+    /// spec §3). Not yet verified.
+    pub kit: Option<String>,
 }
 
 impl std::fmt::Debug for Fetched {
@@ -456,16 +473,16 @@ impl<'de> Visitor<'de> for FieldVisitor {
     }
 }
 
-/// The roster text out of a source's `DOTS_ROSTER` value. A roster that is not text, or is empty,
-/// is refused: a missing one is `None`, never an error.
-fn roster_text(field: Field) -> std::result::Result<String, SourceError> {
+/// The signed text out of a source's `DOTS_ROSTER` or `DOTS_KIT` value (`entry`). One that is
+/// not text, or is empty, is refused: a missing one is `None`, never an error.
+fn signed_text(entry: &str, field: Field) -> std::result::Result<String, SourceError> {
     match field {
         Field::Text(mut text) if !text.is_empty() => Ok(std::mem::take(&mut *text)),
-        _ => Err(SourceError::Invalid(format!("{ROSTER_ENTRY} is not text"))),
+        _ => Err(SourceError::Invalid(format!("{entry} is not text"))),
     }
 }
 
-/// The entries of a source's map. `DOTS_POLICY` and `DOTS_ROSTER` are never entries, and a name
+/// The entries of a source's map. `DOTS_POLICY`, `DOTS_ROSTER` and `DOTS_KIT` are never entries, and a name
 /// that is not a variable name is skipped with a warning. A value that is not text is refused,
 /// and so are two names that differ only in case, since names compare without case.
 fn collect_entries(
@@ -474,7 +491,10 @@ fn collect_entries(
     let mut entries = BTreeMap::new();
     let mut seen: HashMap<String, String> = HashMap::new();
     for (name, field) in raw {
-        if name.eq_ignore_ascii_case(POLICY_ENTRY) || name.eq_ignore_ascii_case(ROSTER_ENTRY) {
+        if [POLICY_ENTRY, ROSTER_ENTRY, KIT_ENTRY]
+            .iter()
+            .any(|kept| name.eq_ignore_ascii_case(kept))
+        {
             continue;
         }
         if check_variable_name(&name).is_err() {

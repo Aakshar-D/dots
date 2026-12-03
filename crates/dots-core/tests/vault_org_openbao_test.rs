@@ -125,6 +125,7 @@ async fn a_token_read_gives_the_entries_and_the_policy() {
             "GET /v1/secret/data/dots/env",
             "GET /v1/secret/data/dots/policy",
             "GET /v1/secret/data/dots/roster",
+            "GET /v1/secret/data/dots/kit",
             "GET /v1/auth/token/lookup-self",
         ]
     );
@@ -149,7 +150,7 @@ async fn the_namespace_header_is_sent_only_when_set() {
     source.fetch(&login("alice", PASSWORD)).await.unwrap();
 
     let seen = fake.requests();
-    assert_eq!(seen.len(), 8, "{:?}", fake.calls());
+    assert_eq!(seen.len(), 10, "{:?}", fake.calls());
     for seen in seen {
         assert_eq!(seen.namespace.as_deref(), Some("team-a/"), "{seen:?}");
     }
@@ -187,6 +188,7 @@ async fn each_path_segment_is_percent_encoded() {
             "GET /v1/kv/team/data/eng%20ops/q%3Fx%23y/env",
             "GET /v1/kv/team/data/eng%20ops/q%3Fx%23y/policy",
             "GET /v1/kv/team/data/eng%20ops/q%3Fx%23y/roster",
+            "GET /v1/kv/team/data/eng%20ops/q%3Fx%23y/kit",
         ]
     );
 }

@@ -26,9 +26,9 @@ use crate::vault::org::signed::verify_with_any;
 pub const KIT_VERSION: u32 = 1;
 /// The only envelope version this Sage reads.
 pub const KIT_ENVELOPE_VERSION: u32 = 1;
-/// The longest kit text. A source's answer is read up to 1 MiB, and the envelope escapes the
-/// text inside it.
-pub const MAX_KIT_BYTES: usize = 384 * 1024;
+/// The longest kit text. A source's answer is read up to 1 MiB, and the text is escaped twice
+/// on its way there: once in the envelope and once in the answer.
+pub const MAX_KIT_BYTES: usize = 256 * 1024;
 /// The longest file of a skill, and the longest context text.
 pub const MAX_KIT_FILE_BYTES: usize = 64 * 1024;
 /// The most files one skill brings.

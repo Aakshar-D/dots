@@ -639,6 +639,7 @@ async fn sops_edit_is_a_draft_to_copy() {
             policy: signed_policy.clone(),
             roster: Some(roster.to_string()),
             roster_note: None,
+            kit: None,
         })
     };
     scripted.answer(file(&sign_roster(&h.keys, &text)));

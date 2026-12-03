@@ -1,7 +1,7 @@
 //! A SOPS file encrypted with age (env vault spec §6.1): the file at the join code's
 //! `location`, a local path synced by git or IT, or an `https://` URL. Only SOPS's JSON format
 //! is read. The file holds `{"env": {NAME: value, …}, "policy": "<signed policy text>"}` and may
-//! hold `"roster": "<signed member list>"`. Other keys are ignored but covered by the MAC.
+//! hold `"roster": "<signed member list>"` and `"kit": "<signed kit>"`. Other keys are ignored but covered by the MAC.
 //!
 //! This PC holds its own age identity for the org, and the admin adds its public key as a
 //! recipient. Opening the file follows SOPS 3.13 exactly:
@@ -57,7 +57,7 @@ use zeroize::Zeroizing;
 
 use super::{
     collect_entries, read_json, request_failed, status_failed, Fetched, Field, Source, SourceCreds,
-    SourceError, MAX_ANSWER_BYTES, ROSTER_ENTRY,
+    SourceError, KIT_ENTRY, MAX_ANSWER_BYTES, ROSTER_ENTRY,
 };
 use crate::vault::org::SopsSettings;
 use crate::{Error, Result};
@@ -228,6 +228,7 @@ fn open(file: &Node, identity: &x25519::Identity) -> std::result::Result<Fetched
     let mut env = Part::Missing;
     let mut policy = Part::Missing;
     let mut roster = Part::Missing;
+    let mut kit = Part::Missing;
     let mut path = Vec::new();
     for (key, node) in top {
         if key == METADATA {
@@ -256,6 +257,12 @@ fn open(file: &Node, identity: &x25519::Identity) -> std::result::Result<Fetched
             }
             ("roster", other) => {
                 roster = match run.walk(other, &mut path)? {
+                    Some(plain) => Part::Found(plain),
+                    None => Part::NotItsShape,
+                }
+            }
+            ("kit", other) => {
+                kit = match run.walk(other, &mut path)? {
                     Some(plain) => Part::Found(plain),
                     None => Part::NotItsShape,
                 }
@@ -289,6 +296,14 @@ fn open(file: &Node, identity: &x25519::Identity) -> std::result::Result<Fetched
         Part::NotItsShape => return Err(roster_not_text()),
         Part::Found(Plain::Unencrypted) => return Err(not_encrypted(&["roster"])),
         Part::Found(plain) => Some(plain.into_text().ok_or_else(roster_not_text)?.to_string()),
+    };
+    // So is the kit.
+    let kit_not_text = || SourceError::Invalid(format!("{KIT_ENTRY} is not text"));
+    let kit = match kit {
+        Part::Missing => None,
+        Part::NotItsShape => return Err(kit_not_text()),
+        Part::Found(Plain::Unencrypted) => return Err(not_encrypted(&["kit"])),
+        Part::Found(plain) => Some(plain.into_text().ok_or_else(kit_not_text)?.to_string()),
     };
     let env = match env {
         Part::Missing => return Err(SourceError::Invalid("the file has no env object".into())),
@@ -326,6 +341,7 @@ fn open(file: &Node, identity: &x25519::Identity) -> std::result::Result<Fetched
         policy: policy.to_string(),
         roster,
         roster_note: None,
+        kit,
     })
 }
 
