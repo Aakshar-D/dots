@@ -327,6 +327,11 @@ pub struct Runtime {
     shutdown: CancellationToken,
 }
 
+/// Where the number of the last kit saved for `org_id` is kept.
+fn kit_made_key(org_id: &str) -> String {
+    format!("kit_made:{org_id}")
+}
+
 impl Runtime {
     pub async fn start(cfg: Config) -> Result<Runtime> {
         std::fs::create_dir_all(&cfg.data_dir)?;
@@ -2550,6 +2555,129 @@ impl Runtime {
         let file = crate::sol_file::to_file(&dot.spec);
         tokio::fs::write(path, serde_json::to_string_pretty(&file)? + "\n").await?;
         Ok(())
+    }
+
+    /// The kit the admin's picks make for `picks.org_id`, with everything that stands in the
+    /// way of signing it (account kit spec §5): problems, and what it would give away of this
+    /// PC. Nothing is written or signed.
+    pub async fn kit_draft(
+        &self,
+        picks: crate::accounts::KitPicks,
+    ) -> Result<crate::accounts::KitDraft> {
+        use crate::accounts::{draft_kit, Device, KitInputs};
+        crate::vault::org::check_org_id(&picks.org_id)?;
+        // An account this PC joined: only its Owner or an Admin makes its kit. For an org id no
+        // account stands behind, the file's signer is what a person trusts (spec §12).
+        if self.store.get_org(&picks.org_id).await?.is_some() {
+            crate::accounts::require(Some(&self.orgs), Some(&picks.org_id), Permission::ManageKit)
+                .await?;
+        }
+        let library = self.store.list_library_items().await?;
+        let sols: Vec<(String, DotSpec)> = self
+            .store
+            .list_dots()
+            .await?
+            .into_iter()
+            .map(|dot| (dot.id, dot.spec))
+            .collect();
+        let installed = self.library.installed_plugins();
+        let identity = self.identity().await?;
+        let device = Device::of_this_pc(&self.store.install_id().await?, &identity.email);
+        let seq = self.kit_made_seq(&picks.org_id).await? + 1;
+        let issued_at = self
+            .clock
+            .now()
+            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        // Reads the picked skills' folders.
+        let mut draft = tokio::task::spawn_blocking(move || {
+            draft_kit(
+                &picks,
+                &KitInputs {
+                    library: &library,
+                    sols: &sols,
+                    installed: &installed,
+                    device: &device,
+                    issued_at: &issued_at,
+                    seq,
+                },
+            )
+        })
+        .await
+        .map_err(|e| Error::Other(format!("making the kit failed: {e}")))?;
+        draft.notes.push(if identity.name.is_empty() {
+            "The file carries your Sage ID.".to_string()
+        } else {
+            format!(
+                "The file carries your Sage ID and the name of your profile, {}.",
+                identity.name
+            )
+        });
+        Ok(draft)
+    }
+
+    /// Signs the kit the picks make with this PC's Sage ID and writes it to the kit file `path`
+    /// (spec §12). Refused while the draft has a problem or a leak the admin did not let
+    /// through; what is written is first read back as a member's Sage reads it.
+    pub async fn kit_save(
+        &self,
+        picks: crate::accounts::KitPicks,
+        path: &std::path::Path,
+    ) -> Result<crate::accounts::KitSaved> {
+        use crate::accounts::{
+            kit_envelope, kit_hash, parse_kit_file, KitFile, KitSaved, KIT_FILE_SUFFIX,
+            MAX_SIGNER_NAME,
+        };
+        let named = path.file_name().is_some_and(|name| {
+            name.to_string_lossy()
+                .to_ascii_lowercase()
+                .ends_with(KIT_FILE_SUFFIX)
+        });
+        if !named {
+            return Err(Error::Invalid(format!(
+                "a kit file's name ends with {KIT_FILE_SUFFIX}"
+            )));
+        }
+        // Made again here: what the screen showed is not what gets signed.
+        let draft = self.kit_draft(picks).await?;
+        if let Some(why) = draft.refusal() {
+            return Err(Error::Invalid(why));
+        }
+        let identity = self.identity().await?;
+        let (org_id, seq) = (draft.kit.org_id.clone(), draft.kit.seq);
+        let text = draft.kit.to_text();
+        let signature = self
+            .orgs
+            .sign(&text, &format!("sage kit {org_id} {seq}"))
+            .await?;
+        let file = KitFile {
+            signer_key: identity.public_key.clone(),
+            signer_name: identity.name.chars().take(MAX_SIGNER_NAME).collect(),
+            signed: kit_envelope(&text, &signature),
+        }
+        .to_text();
+        parse_kit_file(&file)
+            .and_then(|file| file.open())
+            .map_err(|e| Error::Other(format!("the kit did not pass its own check: {e}")))?;
+        tokio::fs::write(path, file + "\n").await?;
+        self.store
+            .set_marker(&kit_made_key(&org_id), &json!(seq), false)
+            .await?;
+        Ok(KitSaved {
+            org_id,
+            seq,
+            hash: kit_hash(&text),
+            signer: identity.fingerprint,
+        })
+    }
+
+    /// The number of the last kit this PC saved for `org_id`; 0 before the first.
+    async fn kit_made_seq(&self, org_id: &str) -> Result<u64> {
+        Ok(self
+            .store
+            .marker(&kit_made_key(org_id))
+            .await?
+            .and_then(|seq| seq.as_u64())
+            .unwrap_or(0))
     }
 
     /// Refuses a workspace the account (`None` is Personal) doesn't have.

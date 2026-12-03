@@ -3328,6 +3328,7 @@
       "manage_members",
       "manage_workspaces",
       "manage_guardrails",
+      "manage_kit",
       "sign_roster"
     ],
     "RunStatus": [
@@ -12757,6 +12758,15 @@
       "action": "change guardrails",
       "note": null,
       "permission": "manage_guardrails",
+      "roles": [
+        "owner",
+        "admin"
+      ]
+    },
+    {
+      "action": "change the account's kit",
+      "note": null,
+      "permission": "manage_kit",
       "roles": [
         "owner",
         "admin"

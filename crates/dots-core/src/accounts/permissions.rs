@@ -27,6 +27,8 @@ pub enum Permission {
     EditGoals,
     /// Change a workspace's guardrails (guardrails spec §5).
     ManageGuardrails,
+    /// Make or change the account's kit (account kit spec §9).
+    ManageKit,
 }
 
 impl Permission {
@@ -43,6 +45,7 @@ impl Permission {
         Self::ManageMembers,
         Self::ManageWorkspaces,
         Self::ManageGuardrails,
+        Self::ManageKit,
         Self::SignRoster,
     ];
 
@@ -61,6 +64,7 @@ impl Permission {
             Self::SignRoster => "sign the member list",
             Self::EditGoals => "change goals",
             Self::ManageGuardrails => "change guardrails",
+            Self::ManageKit => "change the account's kit",
         }
     }
 }
@@ -80,6 +84,7 @@ pub fn can(role: Role, p: Permission) -> bool {
         Permission::ManageMembers
         | Permission::ManageWorkspaces
         | Permission::ManageGuardrails
+        | Permission::ManageKit
         | Permission::SignRoster => matches!(role, Role::Owner | Role::Admin),
     }
 }

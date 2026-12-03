@@ -230,7 +230,8 @@ impl LeakKind {
 
 /// One thing a kit would give away: where it is, what kind it is, and what to show the admin.
 /// `shown` of a secret says only what kind of secret it reads as.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Leak {
     pub place: String,
     pub kind: LeakKind,
@@ -434,7 +435,8 @@ impl Kit {
     }
 
     /// Every rule but the org, the date and the secrets.
-    fn check(&self) -> Result<(), KitError> {
+    /// Every rule of spec §4 but the secrets (`leaks` names those one by one).
+    pub fn check(&self) -> Result<(), KitError> {
         if self.seq == 0 {
             return Err(invalid("'seq' starts at 1"));
         }

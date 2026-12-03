@@ -4,7 +4,7 @@
 
 use dots_core::accounts::{can, role_matrix, Access, Permission, Role};
 
-const ALL: [Permission; 12] = [
+const ALL: [Permission; 13] = [
     Permission::View,
     Permission::EditDots,
     Permission::RunDots,
@@ -17,6 +17,7 @@ const ALL: [Permission; 12] = [
     Permission::SignRoster,
     Permission::EditGoals,
     Permission::ManageGuardrails,
+    Permission::ManageKit,
 ];
 
 #[test]
@@ -36,6 +37,7 @@ fn can_matrix() {
         (SignRoster, [false, false, true, true]),
         (EditGoals, [false, true, true, true]),
         (ManageGuardrails, [false, false, true, true]),
+        (ManageKit, [false, false, true, true]),
     ];
     assert_eq!(table.len(), ALL.len());
     let roles = [Role::Viewer, Role::Member, Role::Admin, Role::Owner];
@@ -64,6 +66,7 @@ fn each_permission_names_its_action() {
             "sign the member list",
             "change goals",
             "change guardrails",
+            "change the account's kit",
         ]
     );
 }

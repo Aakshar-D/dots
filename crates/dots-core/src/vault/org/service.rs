@@ -1813,6 +1813,13 @@ impl Orgs {
         }
     }
 
+    /// Signs `text` with this PC's Sage ID (`sign_with_identity`): the secret key stays in the
+    /// secret store this service holds.
+    pub(crate) async fn sign(&self, text: &str, trusted_comment: &str) -> crate::Result<String> {
+        crate::accounts::sign_with_identity(self.store(), self.secrets(), text, trusted_comment)
+            .await
+    }
+
     pub(super) fn store(&self) -> &Store {
         &self.inner.store
     }
