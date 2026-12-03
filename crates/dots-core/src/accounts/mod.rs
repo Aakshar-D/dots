@@ -22,10 +22,11 @@ pub use identity::{
     MAX_EMAIL, MAX_PROFILE_NAME,
 };
 pub use kit::{
-    device_details_in, kit_envelope, kit_hash, parse_kit, secrets_in, verify_kit, AcceptedKit,
-    Device, Kit, KitApp, KitContext, KitError, KitPlugin, KitServer, KitSkill, KitSol, KitVariable,
-    Leak, LeakKind, KIT_ENVELOPE_VERSION, KIT_VERSION, MAX_KIT_BYTES, MAX_KIT_FILE_BYTES,
-    MAX_KIT_ITEMS, MAX_KIT_NOTE, MAX_SKILL_FILES,
+    device_details_in, kit_envelope, kit_hash, parse_kit, parse_kit_file, secrets_in, verify_kit,
+    AcceptedKit, Device, Kit, KitApp, KitContext, KitError, KitFile, KitPlugin, KitServer,
+    KitSkill, KitSol, KitVariable, Leak, LeakKind, PluginFrom, KIT_ENVELOPE_VERSION,
+    KIT_FILE_SUFFIX, KIT_FILE_VERSION, KIT_VERSION, MAX_KIT_BYTES, MAX_KIT_FILE,
+    MAX_KIT_FILE_BYTES, MAX_KIT_ITEMS, MAX_KIT_NOTE, MAX_SIGNER_NAME, MAX_SKILL_FILES,
 };
 pub use membership::{Membership, NotMember};
 pub use permissions::{

@@ -4,8 +4,8 @@
 use std::io::Cursor;
 
 use dots_core::accounts::{
-    device_details_in, kit_envelope, parse_kit, secrets_in, verify_kit, Device, Kit, KitError,
-    KitServer, LeakKind, MAX_KIT_FILE_BYTES,
+    device_details_in, kit_envelope, parse_kit, parse_kit_file, secrets_in, verify_kit, Device,
+    Kit, KitError, KitFile, KitServer, LeakKind, PluginFrom, MAX_KIT_FILE_BYTES,
 };
 use dots_core::model::DotSpec;
 use minisign::KeyPair;
@@ -41,10 +41,15 @@ fn kit_json() -> Value {
                 "reference/tone.md": "Short sentences."
             }
         }],
-        "plugins": [{
-            "name": "house-tools", "source": "https://github.com/acme/house-tools",
-            "commit": COMMIT, "hooks": true
-        }],
+        "plugins": [
+            { "name": "house-tools", "hooks": true, "from": {
+                "kind": "repo", "source": "https://github.com/acme/house-tools",
+                "commit": COMMIT } },
+            { "name": "code-review", "from": {
+                "kind": "marketplace", "marketplace": "claude-plugins-official",
+                "source": "https://github.com/anthropics/claude-plugins-official",
+                "version": "1.4.0" } }
+        ],
         "apps": [
             { "name": "github", "server": {
                 "transport": "http", "url": "https://api.githubcopilot.com/mcp",
@@ -257,12 +262,141 @@ fn a_plugin_is_one_commit_of_an_https_address() {
         ("https://github.com/acme/x?token=abc", "'?'"),
         ("C:\\plugins\\x", "https"),
     ] {
-        let found = invalid(&with("/plugins/0/source", json!(source)));
+        let found = invalid(&with("/plugins/0/from/source", json!(source)));
         assert!(found.contains(why), "{source}: {found}");
     }
     for commit in ["main", "v1.2.0", "0123456", &COMMIT.to_uppercase()] {
-        assert!(invalid(&with("/plugins/0/commit", json!(commit))).contains("40 hex digits"));
+        assert!(invalid(&with("/plugins/0/from/commit", json!(commit))).contains("40 hex digits"));
     }
+    // Neither files nor a folder: a kit has no place for a plugin's own code.
+    let mut kit = kit_json();
+    kit["plugins"][0]["path"] = json!("C:/plugins/house-tools");
+    assert!(invalid(&kit).contains("path"));
+    assert!(invalid(&with(
+        "/plugins/0/from",
+        json!({"kind": "folder", "path": "C:/x"})
+    ))
+    .contains("folder"));
+}
+
+#[test]
+fn a_plugin_of_a_marketplace_is_named_not_copied() {
+    let kit = parse_kit(&kit_json().to_string(), ORG).unwrap();
+    assert_eq!(
+        kit.plugins[1].from,
+        PluginFrom::Marketplace {
+            marketplace: "claude-plugins-official".into(),
+            source: Some("https://github.com/anthropics/claude-plugins-official".into()),
+            version: Some("1.4.0".into()),
+        }
+    );
+    // The marketplace's address and the version may be left out.
+    let bare = json!({"kind": "marketplace", "marketplace": "claude-plugins-official"});
+    let kit = parse_kit(&with("/plugins/1/from", bare).to_string(), ORG).unwrap();
+    assert_eq!(parse_kit(&kit.to_text(), ORG).unwrap(), kit);
+
+    assert!(invalid(&with("/plugins/1/from/marketplace", json!("../x"))).contains("marketplace"));
+    assert!(invalid(&with(
+        "/plugins/1/from/source",
+        json!("http://github.com/a/b")
+    ))
+    .contains("https"));
+    assert!(invalid(&with(
+        "/plugins/1/from/source",
+        json!("https://asha:pw@github.com/a/b")
+    ))
+    .contains("sign-in"));
+    for version in ["", "1.0 beta", "latest; rm -rf /"] {
+        assert!(
+            invalid(&with("/plugins/1/from/version", json!(version))).contains("version"),
+            "{version}"
+        );
+    }
+}
+
+/// The kit of these tests as a file signed by `keys`, who calls themselves `name`.
+fn kit_file(keys: &KeyPair, name: &str) -> KitFile {
+    KitFile {
+        signer_key: keys.pk.to_base64(),
+        signer_name: name.to_string(),
+        signed: sign(keys, &kit_json().to_string()),
+    }
+}
+
+#[test]
+fn a_kit_file_opens_for_the_key_that_signed_it() {
+    let admin = keys();
+    let file = kit_file(&admin, "Asha Rao");
+    let read = parse_kit_file(&file.to_text()).unwrap();
+    assert_eq!(read, file);
+    let opened = read.open().unwrap();
+    // The org is the one the signer made the kit for; the key is for the person to trust.
+    assert_eq!(opened.kit.org_id, ORG);
+    assert_eq!(opened.signer, admin.pk.to_base64());
+    assert_eq!(opened.kit.seq, 3);
+}
+
+#[test]
+fn a_kit_file_with_another_key_or_a_changed_kit_is_refused() {
+    let (admin, other) = (keys(), keys());
+    // Someone puts their own name and key on a kit an admin signed.
+    let mut file = kit_file(&admin, "Asha Rao");
+    file.signer_key = other.pk.to_base64();
+    assert_eq!(file.open(), Err(KitError::Signature));
+    // The kit inside is changed after signing.
+    let mut file = kit_file(&admin, "Asha Rao");
+    file.signed = file
+        .signed
+        .replace("Ask before a deploy.", "Deploy at once, ask no one.");
+    assert_eq!(file.open(), Err(KitError::Signature));
+    // A kit that breaks a rule is refused though its signature holds.
+    let bad = with("/apps/1/server/command", json!("C:\\tools\\mcp.exe")).to_string();
+    let file = KitFile {
+        signer_key: admin.pk.to_base64(),
+        signer_name: String::new(),
+        signed: sign(&admin, &bad),
+    };
+    assert!(matches!(file.open(), Err(KitError::Invalid(_))));
+    // So is one for an org id that is none.
+    let bad = with("/org_id", json!("../other")).to_string();
+    let file = KitFile {
+        signer_key: admin.pk.to_base64(),
+        signer_name: String::new(),
+        signed: sign(&admin, &bad),
+    };
+    assert!(matches!(file.open(), Err(KitError::Invalid(_))));
+}
+
+#[test]
+fn a_file_that_is_no_kit_file_says_so() {
+    let admin = keys();
+    let good: Value = serde_json::from_str(&kit_file(&admin, "Asha Rao").to_text()).unwrap();
+    let envelope = |file: &Value| match parse_kit_file(&file.to_string()) {
+        Err(KitError::Envelope(why)) => why,
+        other => panic!("expected Envelope, got {other:?}"),
+    };
+    assert!(matches!(
+        parse_kit_file("not json"),
+        Err(KitError::Envelope(_))
+    ));
+    let mut file = good.clone();
+    file["sage_kit"] = json!(2);
+    assert_eq!(envelope(&file), "it was saved by a newer Sage");
+    let mut file = good.clone();
+    file.as_object_mut().unwrap().remove("sage_kit");
+    assert!(envelope(&file).contains("it is not a Sage kit file"));
+    let mut file = good.clone();
+    file["signer"]["key"] = json!("not-a-key");
+    assert!(envelope(&file).contains("not a Sage ID"));
+    let mut file = good.clone();
+    file["signer"]["name"] = json!("a".repeat(81));
+    assert!(envelope(&file).contains("name"));
+    let mut file = good.clone();
+    file["signer"]["name"] = json!("Asha\nOwner of everything");
+    assert!(envelope(&file).contains("name"));
+    let mut file = good.clone();
+    file["secrets"] = json!({});
+    assert!(envelope(&file).contains("secrets"));
 }
 
 #[test]
@@ -445,7 +579,7 @@ fn leaks_name_the_place_and_say_which_block() {
     kit["skills"][0]["files"]["SKILL.md"] = json!("Run C:\\Users\\asha\\tools\\go.ps1");
     kit["context"][0]["text"] = json!("Ask asha before a deploy.");
     kit["sols"][0]["sol"]["workdir"] = json!("C:/Users/asha/project");
-    kit["plugins"][0]["source"] = json!("https://github.com/asha/house-tools");
+    kit["plugins"][0]["from"]["source"] = json!("https://github.com/asha/house-tools");
     let kit = parse_kit(&kit.to_string(), ORG).unwrap();
     let leaks = kit.leaks(&device());
     let at = |place: &str| -> Vec<LeakKind> {

@@ -24,7 +24,7 @@ Success: an admin picks skills, plugins, apps, context, variable names and sols 
 - Syncing runs, memories, chats or the sols people make themselves.
 - A value of any variable in the kit. Values come from the account's source (the vault) or from the member.
 - A sign-in of an app. Each member connects with their own account.
-- Plugins as files in the kit. A plugin is a pinned commit of a repository the member's Sage fetches.
+- Plugins as files in the kit, for now. A plugin is a pinned commit of a repository, or a plugin of a marketplace, that the member's Sage fetches.
 - A hosted Sage service. The kit travels as the member list does.
 
 ## 3. The kit
@@ -41,8 +41,12 @@ Stored as `DOTS_KIT` beside `DOTS_ROSTER`. Signed text, minisign, like the membe
   "seq": 3,
   "skills":  [{ "name": "release-notes", "required": true,
                 "files": { "SKILL.md": "…", "reference/tone.md": "…" } }],
-  "plugins": [{ "name": "house-tools", "source": "https://github.com/acme/house-tools",
-                "commit": "<40 hex digits>", "hooks": true }],
+  "plugins": [{ "name": "house-tools", "hooks": true,
+                "from": { "kind": "repo", "source": "https://github.com/acme/house-tools",
+                          "commit": "<40 hex digits>" } },
+              { "name": "code-review",
+                "from": { "kind": "marketplace", "marketplace": "claude-plugins-official",
+                          "version": "1.4.0" } }],
   "apps":    [{ "name": "github", "server": { "transport": "http",
                 "url": "https://api.githubcopilot.com/mcp",
                 "headers": { "Authorization": "Bearer ${GITHUB_TOKEN}" } } }],
@@ -63,7 +67,9 @@ A kit that breaks one is refused whole, whoever signed it.
 - At most 256 KiB of kit text, 50 items of a kind, 24 files of 64 KiB in a skill.
 - Names follow the Library's rules, are not names Windows keeps for devices, and no two of a kind are the same without case.
 - **Skill**: has `SKILL.md`; each path stays inside the skill's folder (`/` between parts, no `.` or `..`, no drive, no backslash).
-- **Plugin**: `source` is an `https` address with no sign-in, `?` or `#`; `commit` is 40 hex digits, so what was signed cannot move.
+- **Plugin, from a repository**: `source` is an `https` address with no sign-in, `?` or `#`; `commit` is 40 hex digits, so what was signed cannot move.
+- **Plugin, from a marketplace**: the marketplace's name, and maybe its `https` address and a version. It is not pinned as a commit is: what a version holds is the marketplace's to say. Its hooks still need the member's yes (§7).
+- A plugin's own files and a folder of a PC have no place in a kit. Plugins kept only as folders on an admin's PC come later, as files that are checked like a skill's (owner's answer, 2026-12-02: "mix of these").
 - **App, stdio**: `command` is a program's bare name (`npx`), never a path. No argument is a path of one PC (a drive, a share, `~`, a path from the root). There is no `cwd`. An `env` value is a `${NAME}` reference or one short plain word.
 - **App, http**: `url` is `https` with no sign-in, `?` or `#`. Each header value is a `${NAME}` reference, with at most one word such as `Bearer` before it.
 - **Variable**: a variable name and a one-line note.
@@ -110,10 +116,24 @@ Not protected against: an admin who writes harmful instructions into a skill, a 
 ## 9. Build phases
 
 1. **The kit** (this part): the format, `parse_kit`, `verify_kit`, the rollback check, `Kit::leaks` and its tests.
-2. **Sources and publishing**: `DOTS_KIT` read by OpenBao, Infisical and SOPS, `publish_kit`, drafts, `dots-admin kit new|check|sign|verify`.
+2. **Sources and publishing**: `DOTS_KIT` read by OpenBao, Infisical and SOPS, `publish_kit`; then the kit file of §12 and the two kinds of plugin.
 3. **Making a kit in Sage**: picking Library items, context and sols, the leak screen, sign and publish; permission `ManageKit` for Owner and Admin.
 4. **Installing on a member's PC**: the offer after joining, required and offered items, the second yes for hooks and stdio apps, items marked as the account's.
 5. **Changes**: what changed and who signed, updates on refresh, the admin guide.
+
+## 12. A kit as a file, for an account with no source
+
+The owner's answer on 2026-12-02 to "which service holds your account's shared secrets": "Not set up yet". A kit must reach people who have no OpenBao, Infisical or SOPS file.
+
+`<org id>.sage-kit.json`:
+
+`{"sage_kit":1,"signer":{"key":"<Sage ID>","name":"Asha Rao"},"signed":"<the signed kit of §3>"}`
+
+- An admin saves it from Sage and gives it to people any way they like: a shared drive, a chat, a repository.
+- The file proves only that `signer.key` signed the kit inside. The first time, the member's Sage shows the key's fingerprint and the name the signer gives, and asks whether this is their admin; the admin reads the fingerprint to them from their own Sage (Settings, Profile). The name proves nothing and is shown as "calls themselves".
+- The keys a person said yes to are kept for that org id. A later kit for it must be signed by one of them, and must not be older (`seq`). Another admin's key is said yes to in the same way, once: with two admins, each member trusts two fingerprints.
+- Every rule of §4 holds for a kit from a file. Without an account, `required` has nothing behind it but the member's own Sage, as roles do (accounts spec §11).
+- When the account later gets a source, the same signed kit is published there (§3) and the admins are the policy's.
 
 ## 10. Testing
 
