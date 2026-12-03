@@ -600,3 +600,17 @@ async fn a_saved_kit_opens_as_what_this_sage_id_signed() {
     ));
     rt.shutdown();
 }
+
+#[test]
+fn hidden_files_of_a_skills_folder_stay_on_the_pc() {
+    let dir = tempfile::tempdir().unwrap();
+    let folder = dir.path().join("notes");
+    write(&folder, "SKILL.md", "---\nname: notes\n---\nShort.\n");
+    write(&folder, ".env", "API_KEY=abc123abc123abc123\n");
+    write(&folder, ".claude/settings.local.json", "{}");
+    write(&folder, "docs/.secret", "x");
+    write(&folder, "docs/tone.md", "Plain.\n");
+    let files = read_skill_files(&folder).unwrap();
+    let paths: Vec<&str> = files.keys().map(String::as_str).collect();
+    assert_eq!(paths, ["SKILL.md", "docs/tone.md"]);
+}

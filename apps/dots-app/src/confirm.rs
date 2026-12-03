@@ -2,6 +2,7 @@
 
 use std::future::Future;
 
+use dots_core::accounts::{KitAnswer, KitDraft, KitInstalled, KitOffer, KitPicks, KitSaved};
 use dots_core::library::{
     check_name, http_origin, origin_changed, HttpOrigin, LibraryConfig, LibraryItem, LibraryKind,
     McpCatalog, McpServerConfig,
@@ -726,6 +727,154 @@ where
     Ok(rt.update_org(org_id, code, creds).await?)
 }
 
+/// What the person is asked, in a native dialog, before the kit of `offer` is installed with
+/// `answer` (account kit spec §14): to trust a signer who is new to them, and each piece of
+/// code they allowed to run. `None` when the answer asks for neither.
+pub fn kit_question(offer: &KitOffer, answer: &KitAnswer) -> String {
+    let kit = &offer.kit;
+    let mut parts = vec![format!(
+        "Install kit #{} for {}?\n\nSigned by Sage ID: {}",
+        kit.seq, kit.org_id, offer.signer_fingerprint
+    )];
+    let holds: Vec<String> = [
+        ("skill", kit.skills.len()),
+        ("plugin", kit.plugins.len()),
+        ("app", kit.apps.len()),
+        ("sol", kit.sols.len()),
+    ]
+    .into_iter()
+    .filter(|(_, count)| *count > 0)
+    .map(|(kind, count)| format!("{count} {kind}{}", if count == 1 { "" } else { "s" }))
+    .collect();
+    if !holds.is_empty() {
+        parts.push(format!("It holds {}.", holds.join(", ")));
+    }
+    if !kit.context.is_empty() {
+        let names: Vec<&str> = kit.context.iter().map(|c| c.name.as_str()).collect();
+        parts.push(format!(
+            "Its rules ({}) will be given to every sol on this PC, yours too.",
+            names.join(", ")
+        ));
+    }
+    if !offer.trusted && answer.trust_signer {
+        let mut signer = format!(
+            "Trust this signer as your admin for {}?\n\nSage ID: {}",
+            offer.kit.org_id, offer.signer_fingerprint
+        );
+        if !offer.signer_name.is_empty() {
+            signer.push_str(&format!("\nCalls themselves: {}", offer.signer_name));
+        }
+        signer.push_str("\n\nSay yes only if your admin read this Sage ID to you.");
+        if !offer.other_signers.is_empty() {
+            signer.push_str("\n\nYou already trust for this account:");
+            for known in &offer.other_signers {
+                signer.push_str(&format!("\n- {} ({})", known.fingerprint, known.name));
+            }
+        }
+        parts.push(signer);
+    }
+    let code: Vec<String> = offer
+        .code
+        .iter()
+        .filter(|code| answer.run.contains(&code.key))
+        .map(|code| format!("- {} {}: {}", code.kind, code.name, code.what))
+        .collect();
+    if !code.is_empty() {
+        parts.push(format!("You allow on this PC:\n{}", code.join("\n")));
+    }
+    parts.join("\n\n")
+}
+
+/// Why the kit of `offer` cannot be installed with `answer`, whatever the person says: its
+/// signer is not trusted and the answer does not trust them, or it is older than the kit
+/// installed. `None` when the person's yes is all that is missing.
+pub fn kit_refused_unasked(offer: &KitOffer, answer: &KitAnswer) -> Option<dots_core::Error> {
+    if !offer.trusted && !answer.trust_signer {
+        return Some(dots_core::Error::NotAllowed(
+            "this kit is signed by someone you have not said is your admin".into(),
+        ));
+    }
+    if offer.state == dots_core::accounts::OfferState::Older {
+        return Some(dots_core::Error::Invalid(match offer.last_seq {
+            Some(last) => format!(
+                "kit #{} is older than kit #{last}, which is installed",
+                offer.kit.seq
+            ),
+            None => "this kit is older than the one installed".into(),
+        }));
+    }
+    None
+}
+
+/// `kit_install`, after the person's yes in a native dialog to a new signer and to the code
+/// the answer allows. The question is made from the file as it is now, and the install names
+/// that file's hash, so what was asked about is what is installed.
+pub async fn kit_install_confirmed<F, Fut>(
+    rt: &Runtime,
+    path: &std::path::Path,
+    answer: KitAnswer,
+    ask: F,
+) -> Result<KitInstalled, CmdError>
+where
+    F: FnOnce(String) -> Fut,
+    Fut: Future<Output = bool>,
+{
+    let offer = rt.kit_open(path).await?;
+    if offer.hash != answer.hash || offer.signer_key != answer.signer_key {
+        return Err(dots_core::Error::Conflict(
+            "the kit file changed since you looked at it; open it again".into(),
+        )
+        .into());
+    }
+    // A kit the core would refuse is refused here, before the person is asked about it.
+    if let Some(refused) = kit_refused_unasked(&offer, &answer) {
+        return Err(refused.into());
+    }
+    // Always: the webview alone installs nothing, not even a kit of a signer trusted before.
+    if !ask(kit_question(&offer, &answer)).await {
+        return Err(CmdError::cancelled("declined: nothing was installed"));
+    }
+    Ok(rt.kit_install(path, answer).await?)
+}
+
+/// What the admin is asked, in a native dialog, before a kit is saved with names of this PC
+/// let through (spec §5). `None` when the draft lets nothing through.
+pub fn kit_leaks_question(draft: &KitDraft) -> Option<String> {
+    let let_through: Vec<String> = draft
+        .leaks
+        .iter()
+        .filter(|leak| leak.allowed)
+        .map(|leak| format!("- {}: {}", leak.place, leak.shown))
+        .collect();
+    (!let_through.is_empty()).then(|| {
+        format!(
+            "This kit will go to other people with these details of this PC in it:\n{}",
+            let_through.join("\n")
+        )
+    })
+}
+
+/// `kit_save`, after the admin's yes in a native dialog to each name of this PC the picks let
+/// through. The save makes the kit again from the picks; it refuses whatever is left.
+pub async fn kit_save_confirmed<F, Fut>(
+    rt: &Runtime,
+    picks: KitPicks,
+    path: &std::path::Path,
+    ask: F,
+) -> Result<KitSaved, CmdError>
+where
+    F: FnOnce(String) -> Fut,
+    Fut: Future<Output = bool>,
+{
+    let draft = rt.kit_draft(picks.clone()).await?;
+    if let Some(question) = kit_leaks_question(&draft) {
+        if !ask(question).await {
+            return Err(CmdError::cancelled("declined: nothing was saved"));
+        }
+    }
+    Ok(rt.kit_save(picks, path).await?)
+}
+
 /// Whether the environment answers confirmations instead of the user.
 pub fn preconfirmed(debug_build: bool, env: Option<&str>) -> bool {
     debug_build && env == Some("yes")
@@ -773,6 +922,103 @@ mod tests {
         plugin_starts(plugin_info(stored, config).as_ref(), &|_| None)
     }
     use crate::error::CmdErrorKind;
+
+    #[test]
+    fn a_kit_asks_about_a_new_signer_and_the_code_it_runs() {
+        use dots_core::accounts::{CodeItem, Kit, KnownSigner, OfferState};
+        let mut offer = KitOffer {
+            kit: Kit::new("acme-eng", "2026-12-02T09:00:00Z"),
+            hash: "h".into(),
+            signer_key: "k".into(),
+            signer_fingerprint: "AB12 CD34".into(),
+            signer_name: "Asha Rao".into(),
+            trusted: false,
+            other_signers: vec![],
+            last_seq: None,
+            state: OfferState::New,
+            code: vec![CodeItem {
+                key: "app:files".into(),
+                kind: "app".into(),
+                name: "files".into(),
+                what: "starts the program: npx -y @acme/files-mcp".into(),
+            }],
+        };
+        let answer = |trust_signer: bool, run: &[&str]| KitAnswer {
+            hash: "h".into(),
+            signer_key: "k".into(),
+            trust_signer,
+            run: run.iter().map(|key| key.to_string()).collect(),
+        };
+        // A signer who is not trusted, and no trust given: refused, and nobody is asked.
+        assert!(matches!(
+            kit_refused_unasked(&offer, &answer(false, &[])),
+            Some(dots_core::Error::NotAllowed(_))
+        ));
+        assert!(kit_refused_unasked(&offer, &answer(true, &[])).is_none());
+        // An older kit is refused whoever signed it.
+        offer.state = OfferState::Older;
+        offer.last_seq = Some(5);
+        assert!(matches!(
+            kit_refused_unasked(&offer, &answer(true, &[])),
+            Some(dots_core::Error::Invalid(text)) if text.contains("older than kit #5")
+        ));
+        offer.state = OfferState::New;
+        offer.last_seq = None;
+        // Nothing to trust and nothing to allow: the install itself is still asked about.
+        let plain = kit_question(&offer, &answer(false, &[]));
+        assert!(plain.starts_with("Install kit #1 for acme-eng?\n\nSigned by Sage ID: AB12 CD34"));
+        assert!(!plain.contains("Trust this signer") && !plain.contains("You allow"));
+        // Code that was not allowed is not asked about, and a key of no code asks nothing.
+        assert_eq!(kit_question(&offer, &answer(false, &["app:other"])), plain);
+        let asked = kit_question(&offer, &answer(true, &["app:files"]));
+        assert!(asked.contains("Trust this signer as your admin for acme-eng?"));
+        assert!(asked.contains("Sage ID: AB12 CD34"));
+        assert!(asked.contains("Calls themselves: Asha Rao"));
+        assert!(asked.contains("- app files: starts the program: npx -y @acme/files-mcp"));
+        assert!(!asked.contains("already trust"));
+        // A new signer for an account that has one: who is trusted already is said.
+        offer.other_signers = vec![KnownSigner {
+            fingerprint: "EF56 0789".into(),
+            name: "Ben".into(),
+        }];
+        let asked = kit_question(&offer, &answer(true, &[]));
+        assert!(asked.contains("You already trust for this account:\n- EF56 0789 (Ben)"));
+        assert!(!asked.contains("You allow"));
+        // A signer trusted before is not asked about again; rules for every sol are said.
+        offer.trusted = true;
+        offer.kit.context.push(dots_core::accounts::KitContext {
+            name: "house-rules".into(),
+            required: false,
+            text: "Ask first.".into(),
+        });
+        let asked = kit_question(&offer, &answer(true, &[]));
+        assert!(!asked.contains("Trust this signer"));
+        assert!(asked.contains("Its rules (house-rules) will be given to every sol on this PC"));
+    }
+
+    #[test]
+    fn a_kit_saved_with_a_name_of_this_pc_asks_first() {
+        use dots_core::accounts::{DraftLeak, Kit, LeakKind};
+        let leak = |allowed: bool| DraftLeak {
+            place: "context house-rules".into(),
+            kind: LeakKind::UserName,
+            shown: "asha".into(),
+            blocks: false,
+            allowed,
+        };
+        let draft = |leaks: Vec<DraftLeak>| KitDraft {
+            kit: Kit::new("acme-eng", "2026-12-02T09:00:00Z"),
+            bytes: 0,
+            leaks,
+            notes: vec![],
+            problems: vec![],
+        };
+        assert_eq!(kit_leaks_question(&draft(vec![])), None);
+        // One not let through stops the save itself; there is nothing to ask.
+        assert_eq!(kit_leaks_question(&draft(vec![leak(false)])), None);
+        let asked = kit_leaks_question(&draft(vec![leak(true)])).unwrap();
+        assert!(asked.contains("- context house-rules: asha"), "{asked}");
+    }
 
     #[test]
     fn only_a_new_program_needs_confirmation() {

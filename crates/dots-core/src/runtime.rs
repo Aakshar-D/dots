@@ -2693,8 +2693,37 @@ impl Runtime {
             .map_err(|_| Error::Invalid("it is not a Sage kit file: it is not text".into()))?;
         let file = parse_kit_file(&text).map_err(|e| Error::Invalid(e.to_string()))?;
         let opened = file.open().map_err(|e| Error::Invalid(e.to_string()))?;
+        self.kit_signer_of_account(&opened.kit.org_id, &file.signer_key)
+            .await?;
         let hash = kit_hash(&opened.text);
         Ok((file, opened.kit, hash))
+    }
+
+    /// Refuses a kit file for an account this PC joined unless the account's Owner or one of
+    /// its Admins signed it. The account's own list says who its admins are: a member's yes
+    /// to a fingerprint cannot make someone else one. For an org id no account stands behind,
+    /// the fingerprint is all there is (spec §12).
+    async fn kit_signer_of_account(&self, org_id: &str, signer_key: &str) -> Result<()> {
+        let Some(account) = self.store.get_org(org_id).await? else {
+            return Ok(());
+        };
+        let id = |key: &str| crate::vault::org::key_fingerprint(key).ok();
+        let signer = id(signer_key);
+        let admins = self
+            .orgs
+            .policy(org_id)
+            .map(|policy| policy.admins)
+            .unwrap_or_default();
+        let theirs = signer.is_some()
+            && (id(&account.policy_key) == signer || admins.iter().any(|key| id(key) == signer));
+        if theirs {
+            Ok(())
+        } else {
+            Err(Error::NotAllowed(format!(
+                "this kit is for {org_id}, an account you joined, and neither its owner nor one \
+                 of its admins signed it"
+            )))
+        }
     }
 
     /// A JSON value kept for a kit's org id under `what`.
@@ -2777,8 +2806,8 @@ impl Runtime {
         answer: crate::accounts::KitAnswer,
     ) -> Result<crate::accounts::KitInstalled> {
         use crate::accounts::{
-            app_key, plugin_key, write_folder, AcceptedMark, KitInstalled, KitItem, KitServer,
-            PluginFrom, TrustedSigner,
+            app_key, code_items, plugin_key, sol_key, write_folder, AcceptedMark, KitInstalled,
+            KitItem, KitServer, PluginFrom, TrustedSigner,
         };
         use crate::library::{
             ContextConfig, LibraryConfig, McpServerConfig, PluginConfig, SkillConfig,
@@ -3079,6 +3108,17 @@ impl Runtime {
                 }
             };
             spec.name = sol.name.clone();
+            let key = sol_key(&sol.name);
+            if let Some(asked) = code_items(&kit).into_iter().find(|code| code.key == key) {
+                if !allowed(key) {
+                    report.wait(
+                        "sol",
+                        &sol.name,
+                        format!("{}; allow it by name to add it", asked.what),
+                    );
+                    continue;
+                }
+            }
             let _ = crate::sol_file::fit(&mut spec, &library);
             match self.create_dot(spec, None, None).await {
                 Ok(dot) => {
@@ -3088,7 +3128,7 @@ impl Runtime {
                         name: sol.name.clone(),
                         id: dot.id,
                     });
-                    report.done("sol", &sol.name);
+                    report.done_with("sol", &sol.name, "it is switched off until you turn it on");
                 }
                 Err(Error::Conflict(_)) => report.skip("sol", &sol.name, TAKEN),
                 Err(e) => report.skip("sol", &sol.name, e.to_string()),

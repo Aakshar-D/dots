@@ -61,7 +61,10 @@ fn kit_json() -> Value {
                 "env": { "ACME_KEY": "${ACME_KEY}", "LOG_LEVEL": "info" } } }
         ],
         "context": [{ "name": "house-rules", "required": true, "text": "Ask before a deploy." }],
-        "env": [{ "name": "GITHUB_TOKEN", "note": "A token of your own GitHub account." }],
+        "env": [
+            { "name": "GITHUB_TOKEN", "note": "A token of your own GitHub account." },
+            { "name": "ACME_KEY", "note": "" }
+        ],
         "sols": [sol("reviewer", "Review the change.")]
     })
 }
@@ -612,4 +615,132 @@ fn leaks_name_the_place_and_say_which_block() {
     // The valid kit of these tests gives nothing away.
     let clean = parse_kit(&kit_json().to_string(), ORG).unwrap();
     assert_eq!(clean.leaks(&device()), []);
+}
+
+#[test]
+fn an_app_sets_nothing_that_changes_what_a_program_loads() {
+    let env = |value: Value| with("/apps/1/server/env", value);
+    for name in [
+        "PATH",
+        "Path",
+        "NODE_OPTIONS",
+        "PYTHONSTARTUP",
+        "LD_PRELOAD",
+        "HTTPS_PROXY",
+    ] {
+        let why = invalid(&env(json!({ name: "x" })));
+        assert!(why.contains("a kit does not set it"), "{name}: {why}");
+    }
+    // A variable an app reads is one the kit lists.
+    let why = invalid(&env(json!({ "OTHER": "${OTHER}" })));
+    assert!(why.contains("reads the variable OTHER"), "{why}");
+    let why = invalid(&with(
+        "/apps/0/server/headers",
+        json!({ "Authorization": "Bearer ${NOT_LISTED}" }),
+    ));
+    assert!(why.contains("reads the variable NOT_LISTED"), "{why}");
+    // And no variable goes into an address.
+    let why = invalid(&with(
+        "/apps/0/server/url",
+        json!("https://api.example.com/${GITHUB_TOKEN}"),
+    ));
+    assert!(why.contains("is not an address"), "{why}");
+}
+
+#[test]
+fn a_line_a_member_reads_holds_no_hidden_character_and_is_short() {
+    let args = |value: Value| with("/apps/1/server/args", value);
+    // A direction override, a zero-width space, a line separator, an isolate.
+    for hidden in ["\u{202e}", "\u{200b}", "\u{2028}", "\u{2066}"] {
+        let why = invalid(&args(json!([format!("--safe{hidden}evil")])));
+        assert!(why.contains("hidden character"), "{why}");
+    }
+    let many: Vec<String> = (0..25).map(|n| format!("-a{n}")).collect();
+    assert!(invalid(&args(json!(many))).contains("at most 24 arguments"));
+    let long: Vec<String> = (0..5).map(|_| "x".repeat(250)).collect();
+    assert!(invalid(&args(json!(long))).contains("at most 24 arguments"));
+    // The name a signer gives themselves is one plain line too.
+    let keys = keys();
+    let file = kit_file(&keys, "Asha\u{202e}oaR").to_text();
+    let why = parse_kit_file(&file).unwrap_err().to_string();
+    assert!(why.contains("signer's name"), "{why}");
+}
+
+#[test]
+fn a_file_named_as_a_windows_device_is_refused_with_any_ending() {
+    for path in ["NUL.txt", "docs/com1.md", "LPT1.tar.gz", "aux"] {
+        let mut kit = kit_json();
+        kit["skills"][0]["files"][path] = json!("x");
+        let why = invalid(&kit);
+        assert!(
+            why.contains("is not a file path inside the skill's folder"),
+            "{path}: {why}"
+        );
+    }
+    // A name that only starts like one is a name.
+    let mut kit = kit_json();
+    kit["skills"][0]["files"]["console.md"] = json!("x");
+    kit["skills"][0]["files"]["nulls/auxiliary.md"] = json!("x");
+    parse_kit(&kit.to_string(), ORG).unwrap();
+}
+
+#[test]
+fn a_home_folder_is_found_however_it_is_written() {
+    let found = |text: &str| -> Vec<(LeakKind, String)> { device_details_in(text, &device()) };
+    let home = |text: &str| {
+        found(text)
+            .iter()
+            .any(|(kind, _)| *kind == LeakKind::HomeFolder)
+    };
+    assert!(home("see file:///home/ravi/notes.md"));
+    assert!(home("open C%3A%5CUsers%5Casha%5Crepo"));
+    assert!(home("vscode://file/c%3A/Users/ravi/x"));
+    assert!(home(r"\\wsl$\Ubuntu\home\ravi\repo"));
+    assert!(home(r"\\wsl.localhost\Ubuntu-22.04\home\ravi"));
+    // The user name inside an encoded path is found as a name too.
+    assert!(found("C%3A%5CUsers%5Casha")
+        .iter()
+        .any(|(kind, _)| *kind == LeakKind::UserName));
+}
+
+#[test]
+fn a_folder_of_one_pc_and_a_machine_of_one_network_need_the_admins_yes() {
+    let kinds = |text: &str| -> Vec<(LeakKind, String)> { device_details_in(text, &device()) };
+    let one = |kind: LeakKind, shown: &str| vec![(kind, shown.to_string())];
+    assert_eq!(
+        kinds(r"Clients are kept in D:\clients\acme\2026 now."),
+        one(LeakKind::LocalPath, r"D:\clients\acme\2026")
+    );
+    assert_eq!(
+        kinds(r"Copy it from \\fileserver\share\kits"),
+        one(LeakKind::LocalPath, r"\\fileserver\share\kits")
+    );
+    assert_eq!(
+        kinds("Mounted at /Volumes/Work/repo"),
+        one(LeakKind::LocalPath, "/Volumes/Work/repo")
+    );
+    assert_eq!(
+        kinds("The model runs at http://192.168.1.40:1234/v1"),
+        one(LeakKind::LocalAddress, "192.168.1.40")
+    );
+    assert_eq!(
+        kinds("Reach the NAS at nas.home.lan or build01.corp"),
+        [
+            (LeakKind::LocalAddress, "nas.home.lan".to_string()),
+            (LeakKind::LocalAddress, "build01.corp".to_string())
+        ]
+    );
+    // The same on every PC, or no address at all.
+    for plain in [
+        r"Installed under C:\Program Files\Git and C:\Windows\System32.",
+        "Edit settings.local.json, .env.local and CLAUDE.local.md.",
+        "Windows 10.0.26200 and version 1.10.0.0.1",
+        "Use http://localhost:3000, 127.0.0.1 or host.docker.internal.",
+        "See https://example.com/a/b and /usr/local/bin.",
+        r"Escapes such as \\n\\t are kept.",
+    ] {
+        assert_eq!(kinds(plain), [], "{plain}");
+    }
+    // Neither stops a kit by itself: the admin says whether it is theirs.
+    assert!(!LeakKind::LocalPath.blocks() && !LeakKind::LocalAddress.blocks());
 }

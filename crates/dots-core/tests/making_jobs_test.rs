@@ -119,6 +119,16 @@ async fn start(t: &T, run_id: &str) -> Run {
     t.rt.store().get_run(run_id).await.unwrap()
 }
 
+/// Queues `new` and puts it in the running state by hand. The queue is held meanwhile, so a
+/// runtime whose runs start does not claim the run first and run it to its end.
+async fn queued_and_started(t: &T, new: &NewRun) -> Run {
+    t.rt.hold_runs(true).await;
+    let run = t.rt.store().create_run(new).await.unwrap();
+    let run = start(t, &run.id).await;
+    t.rt.hold_runs(false).await;
+    run
+}
+
 /// A run of `dot` that is running, put there by hand: a new topic started as `trigger`. A chat
 /// is one the person started with a typed message.
 async fn live_run_as(t: &T, dot: &Dot, trigger: TriggerKind) -> Run {
@@ -126,8 +136,7 @@ async fn live_run_as(t: &T, dot: &Dot, trigger: TriggerKind) -> Run {
     if trigger == TriggerKind::Chat {
         new.payload = Some(json!({"message": "watch three blogs", "typed": true}));
     }
-    let run = t.rt.store().create_run(&new).await.unwrap();
-    start(t, &run.id).await
+    queued_and_started(t, &new).await
 }
 
 /// A chat of `dot` the person started with a typed message, whose run is running.
@@ -143,8 +152,7 @@ async fn next_run(t: &T, end: &Run, payload: serde_json::Value) -> Run {
     new.root_run_id = Some(end.root_run_id.clone());
     new.session_id = end.session_id.clone();
     new.payload = Some(payload);
-    let run = t.rt.store().create_run(&new).await.unwrap();
-    start(t, &run.id).await
+    queued_and_started(t, &new).await
 }
 
 /// Ends the run `run_id` by hand as `status`, with `summary` as its final text and `error`.

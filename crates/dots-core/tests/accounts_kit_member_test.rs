@@ -173,7 +173,10 @@ async fn a_kit_installs_after_the_person_says_the_signer_is_their_admin() {
         .collect();
     assert_eq!(
         code,
-        [("app:files", "starts the program: npx -y @acme/files-mcp")]
+        [(
+            "app:files",
+            "starts the program: npx -y @acme/files-mcp; with FILES_KEY=${FILES_KEY}"
+        )]
     );
     assert_eq!(library(&rt).await, []);
 
@@ -430,4 +433,100 @@ async fn an_older_kit_a_changed_file_and_a_new_signer_are_caught() {
     admin_rt.shutdown();
     other_rt.shutdown();
     rt.shutdown();
+}
+
+#[tokio::test]
+async fn a_sol_with_wider_rights_waits_for_a_yes_by_name() {
+    use dots_core::policy::{Policy, Preset};
+    let dir = dirs();
+    let (admin_rt, mut picks) = admin(dir.path(), "admin").await;
+    let mut spec = DotSpec::new("deployer", "Deploy when asked.", "");
+    spec.policy = Policy::preset(Preset::Trusted);
+    let wide = admin_rt.create_dot(spec, None, None).await.unwrap();
+    picks.sols.push(wide.id);
+    let path = save(&admin_rt, &picks, dir.path(), "kit").await;
+    let rt = start(dir.path(), "member").await;
+
+    let offer = rt.kit_open(&path).await.unwrap();
+    let asked: Vec<(&str, &str)> = offer
+        .code
+        .iter()
+        .filter(|code| code.kind == "sol")
+        .map(|code| (code.key.as_str(), code.what.as_str()))
+        .collect();
+    assert_eq!(
+        asked,
+        [(
+            "sol:deployer",
+            "its permissions are trusted, not a new sol's"
+        )]
+    );
+
+    // Not allowed by name: the plain sol is made, the wide one waits.
+    let answer = yes(&rt, &path, true, &[]).await;
+    let report = rt.kit_install(&path, answer).await.unwrap();
+    assert_eq!(sols(&rt).await, ["reviewer"]);
+    assert!(names(&report.waiting).contains(&("sol", "deployer")));
+
+    // Allowed: it is made, switched off.
+    let answer = yes(&rt, &path, false, &["sol:deployer"]).await;
+    let report = rt.kit_install(&path, answer).await.unwrap();
+    assert!(names(&report.installed).contains(&("sol", "deployer")));
+    let dots = rt.store().list_dots().await.unwrap();
+    let made = dots.iter().find(|dot| dot.spec.name == "deployer").unwrap();
+    assert!(!made.spec.enabled);
+    assert_eq!(made.spec.policy.preset, Preset::Trusted);
+}
+
+#[tokio::test]
+async fn a_kit_for_a_joined_account_is_signed_by_its_owner_or_an_admin() {
+    use dots_core::vault::org::{BaoAuth, MemberRow, OpenBaoSettings, OrgRow, SourceSettings};
+    // Someone else's Sage ID.
+    const OWNER: &str = "RWQf6LRCGA9i53mlYecO4IzT51TGPpvWucNSCh1CBM0QTaLn73Y7GFO3";
+    let dir = dirs();
+    let (admin_rt, picks) = admin(dir.path(), "admin").await;
+    let path = save(&admin_rt, &picks, dir.path(), "kit").await;
+    let rt = start(dir.path(), "member").await;
+    let account = |policy_key: &str| OrgRow {
+        id: ORG.into(),
+        name: "Acme Engineering".into(),
+        source: SourceSettings::OpenBao(OpenBaoSettings {
+            address: "https://bao.acme.example".into(),
+            mount: "kv".into(),
+            path: "teams/eng".into(),
+            auth: BaoAuth::Userpass,
+            auth_mount: None,
+            namespace: None,
+        }),
+        policy_key: policy_key.into(),
+        last_issued_at: None,
+        last_fetch_at: None,
+        joined_at: "2026-10-22T09:00:00.000Z".into(),
+        member: MemberRow::default(),
+        pending_request: None,
+    };
+
+    // This PC joined the account, and its owner is someone else: a kit for it signed by
+    // anyone else is refused before the person is asked to trust a fingerprint.
+    rt.store().add_org(&account(OWNER)).await.unwrap();
+    let why = rt.kit_open(&path).await.unwrap_err();
+    assert!(
+        matches!(&why, Error::NotAllowed(text) if text.contains("neither its owner nor one of its admins")),
+        "{why:?}"
+    );
+    let answer = KitAnswer {
+        hash: "any".into(),
+        signer_key: "any".into(),
+        trust_signer: true,
+        run: vec![],
+    };
+    let refused = rt.kit_install(&path, answer).await;
+    assert!(matches!(refused, Err(Error::NotAllowed(_))), "{refused:?}");
+    assert_eq!(library(&rt).await, []);
+
+    // Signed by the account's owner: it opens as any kit does.
+    rt.store().remove_org(ORG).await.unwrap();
+    let owner = admin_rt.identity().await.unwrap().public_key;
+    rt.store().add_org(&account(&owner)).await.unwrap();
+    assert_eq!(rt.kit_open(&path).await.unwrap().state, OfferState::New);
 }

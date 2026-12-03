@@ -140,6 +140,8 @@ fn describe(kind: LeakKind) -> &'static str {
         LeakKind::UserName => "this PC's user name",
         LeakKind::ComputerName => "this PC's name",
         LeakKind::Email => "your email address",
+        LeakKind::LocalPath => "a folder of one PC",
+        LeakKind::LocalAddress => "a machine of one network",
     }
 }
 
@@ -409,6 +411,11 @@ fn collect(
         let Some(name) = entry.file_name().to_str().map(str::to_string) else {
             return Err("a file's name is not text".into());
         };
+        // `.env`, `.git`, `.claude`: a hidden file or folder holds settings and secrets of this
+        // PC, not the skill. None goes into a kit.
+        if name.starts_with('.') {
+            continue;
+        }
         let inside = format!("{prefix}{name}");
         // The entry itself, never what a link points at.
         let kind = entry.file_type().map_err(|_| unreadable())?;

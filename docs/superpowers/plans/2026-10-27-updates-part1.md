@@ -9,7 +9,7 @@
 
 ## Global Constraints
 
-- Repository root `C:/Users/shrad/OneDrive/Documents/LOQ/Dots/dots`, branch `feat/updates-ui` (at `d50f371` when this plan was written); commands run from the root (Git Bash). Never commit to `master`. `git add` names its files. No `Co-Authored-By` or other AI trailer in any commit message.
+- Repository root `<repo>`, branch `feat/updates-ui` (at `d50f371` when this plan was written); commands run from the root (Git Bash). Never commit to `master`. `git add` names its files. No `Co-Authored-By` or other AI trailer in any commit message.
 - Toolchain: every `cargo` command that builds tests runs with `export PATH="/c/Program Files/LLVM/bin:$PATH"` first; Bun at `~/.bun/bin` (`cd ui && ~/.bun/bin/bun ...`). Never run prettier. Low memory: `cargo` with `-j 4`, suites one at a time in the foreground.
 - **Agents never install, uninstall or run an installer, and never touch the installed Dots or `%LOCALAPPDATA%\dots`** (update spec §11). Every install, repair and go-back path is tested behind the `InstallSteps` seam or a fake; smoke runs use a debug build with `DOTS_DATA_DIR` in the scratchpad, where update checks are off.
 - Repository and endpoints: `releases::REPO = "Aakshar-D/dots"`, `releases::API = "https://api.github.com"`; a version's own manifest `https://github.com/Aakshar-D/dots/releases/download/v<version>/latest.json`; the withdrawn marker `releases::WITHDRAWN_MARKER = "<!-- dots:withdrawn -->"` (first line of a withdrawn release's body; part 2 writes it).

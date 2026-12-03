@@ -25,6 +25,7 @@ use dots_core::accounts::api_keys::{ApiKeyView, CreatedApiKey};
 use dots_core::accounts::edit::RosterEdit;
 use dots_core::accounts::{CurrentScope, Identity, Role};
 use dots_core::accounts::{DotAccess, WorkspaceView};
+use dots_core::accounts::{KitAnswer, KitDraft, KitInstalled, KitOffer, KitPicks, KitSaved};
 use dots_core::apps::bundled::BundledOffer;
 use dots_core::apps::kept::KeptData;
 use dots_core::apps::propose::{AppProposal, Decision};
@@ -563,6 +564,51 @@ pub async fn create_dot(
     workspace_id: Option<String>,
 ) -> Res<Dot> {
     Ok(state.rt()?.create_dot(spec, org_id, workspace_id).await?)
+}
+
+/// The kit the admin's picks make, with its problems and what it would give away of this PC
+/// (account kit spec §13). Nothing is signed or written.
+#[tauri::command]
+pub async fn kit_draft(state: State<'_, AppState>, picks: KitPicks) -> Res<KitDraft> {
+    Ok(state.rt()?.kit_draft(picks).await?)
+}
+
+/// Signs the kit the picks make and writes it to the kit file `path`. A name of this PC the
+/// picks let through is asked about in a native dialog first.
+#[tauri::command]
+pub async fn kit_save(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    picks: KitPicks,
+    path: String,
+) -> Res<KitSaved> {
+    let rt = state.rt()?;
+    confirm::kit_save_confirmed(&rt, picks, std::path::Path::new(&path), |message| {
+        confirm::ask(&app, "Save this kit?", message)
+    })
+    .await
+}
+
+/// The kit file `path` as the person is shown it (spec §14). Nothing is installed.
+#[tauri::command]
+pub async fn kit_open(state: State<'_, AppState>, path: String) -> Res<KitOffer> {
+    Ok(state.rt()?.kit_open(std::path::Path::new(&path)).await?)
+}
+
+/// Installs the kit file `path`. Trusting a signer who is new, and each piece of code the
+/// answer allows to run, are asked about in a native dialog the webview cannot answer.
+#[tauri::command]
+pub async fn kit_install(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    path: String,
+    answer: KitAnswer,
+) -> Res<KitInstalled> {
+    let rt = state.rt()?;
+    confirm::kit_install_confirmed(&rt, std::path::Path::new(&path), answer, |message| {
+        confirm::ask_in_dialog(&app, "Install this kit?", message)
+    })
+    .await
 }
 
 /// The Claude Code agents on this PC (user, project and plugin folders), each with the dot it
