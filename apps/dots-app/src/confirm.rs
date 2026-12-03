@@ -785,6 +785,27 @@ pub fn kit_question(offer: &KitOffer, answer: &KitAnswer) -> String {
     parts.join("\n\n")
 }
 
+/// Why the kit of `offer` cannot be installed with `answer`, whatever the person says: its
+/// signer is not trusted and the answer does not trust them, or it is older than the kit
+/// installed. `None` when the person's yes is all that is missing.
+pub fn kit_refused_unasked(offer: &KitOffer, answer: &KitAnswer) -> Option<dots_core::Error> {
+    if !offer.trusted && !answer.trust_signer {
+        return Some(dots_core::Error::NotAllowed(
+            "this kit is signed by someone you have not said is your admin".into(),
+        ));
+    }
+    if offer.state == dots_core::accounts::OfferState::Older {
+        return Some(dots_core::Error::Invalid(match offer.last_seq {
+            Some(last) => format!(
+                "kit #{} is older than kit #{last}, which is installed",
+                offer.kit.seq
+            ),
+            None => "this kit is older than the one installed".into(),
+        }));
+    }
+    None
+}
+
 /// `kit_install`, after the person's yes in a native dialog to a new signer and to the code
 /// the answer allows. The question is made from the file as it is now, and the install names
 /// that file's hash, so what was asked about is what is installed.
@@ -804,6 +825,10 @@ where
             "the kit file changed since you looked at it; open it again".into(),
         )
         .into());
+    }
+    // A kit the core would refuse is refused here, before the person is asked about it.
+    if let Some(refused) = kit_refused_unasked(&offer, &answer) {
+        return Err(refused.into());
     }
     // Always: the webview alone installs nothing, not even a kit of a signer trusted before.
     if !ask(kit_question(&offer, &answer)).await {
@@ -924,6 +949,21 @@ mod tests {
             trust_signer,
             run: run.iter().map(|key| key.to_string()).collect(),
         };
+        // A signer who is not trusted, and no trust given: refused, and nobody is asked.
+        assert!(matches!(
+            kit_refused_unasked(&offer, &answer(false, &[])),
+            Some(dots_core::Error::NotAllowed(_))
+        ));
+        assert!(kit_refused_unasked(&offer, &answer(true, &[])).is_none());
+        // An older kit is refused whoever signed it.
+        offer.state = OfferState::Older;
+        offer.last_seq = Some(5);
+        assert!(matches!(
+            kit_refused_unasked(&offer, &answer(true, &[])),
+            Some(dots_core::Error::Invalid(text)) if text.contains("older than kit #5")
+        ));
+        offer.state = OfferState::New;
+        offer.last_seq = None;
         // Nothing to trust and nothing to allow: the install itself is still asked about.
         let plain = kit_question(&offer, &answer(false, &[]));
         assert!(plain.starts_with("Install kit #1 for acme-eng?\n\nSigned by Sage ID: AB12 CD34"));
