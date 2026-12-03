@@ -387,6 +387,7 @@ fn a_plugin_is_named_by_where_it_comes_from() {
     assert_eq!(
         made.kit.plugins[0].from,
         PluginFrom::Marketplace {
+            plugin: "code-review".into(),
             marketplace: "claude-plugins-official".into(),
             source: None,
             version: Some("1.4.0".into()),

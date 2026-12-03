@@ -45,7 +45,8 @@ Stored as `DOTS_KIT` beside `DOTS_ROSTER`. Signed text, minisign, like the membe
                 "from": { "kind": "repo", "source": "https://github.com/acme/house-tools",
                           "commit": "<40 hex digits>" } },
               { "name": "code-review",
-                "from": { "kind": "marketplace", "marketplace": "claude-plugins-official",
+                "from": { "kind": "marketplace", "plugin": "code-review",
+                          "marketplace": "claude-plugins-official",
                           "version": "1.4.0" } }],
   "apps":    [{ "name": "github", "server": { "transport": "http",
                 "url": "https://api.githubcopilot.com/mcp",
@@ -68,7 +69,7 @@ A kit that breaks one is refused whole, whoever signed it.
 - Names follow the Library's rules, are not names Windows keeps for devices, and no two of a kind are the same without case.
 - **Skill**: has `SKILL.md`; each path stays inside the skill's folder (`/` between parts, no `.` or `..`, no drive, no backslash).
 - **Plugin, from a repository**: `source` is an `https` address with no sign-in, `?` or `#`; `commit` is 40 hex digits, so what was signed cannot move.
-- **Plugin, from a marketplace**: the marketplace's name, and maybe its `https` address and a version. It is not pinned as a commit is: what a version holds is the marketplace's to say. Its hooks still need the member's yes (§7).
+- **Plugin, from a marketplace**: the plugin's name there, the marketplace's name, and maybe its `https` address and a version. It is not pinned as a commit is: what a version holds is the marketplace's to say. Its hooks still need the member's yes (§7).
 - A plugin's own files and a folder of a PC have no place in a kit. Plugins kept only as folders on an admin's PC come later, as files that are checked like a skill's (owner's answer, 2026-12-02: "mix of these").
 - **App, stdio**: `command` is a program's bare name (`npx`), never a path. No argument is a path of one PC (a drive, a share, `~`, a path from the root). There is no `cwd`. An `env` value is a `${NAME}` reference or one short plain word.
 - **App, http**: `url` is `https` with no sign-in, `?` or `#`. Each header value is a `${NAME}` reference, with at most one word such as `Bearer` before it.
@@ -148,6 +149,20 @@ The owner's answer on 2026-12-02 to "which service holds your account's shared s
 - The saved file carries the admin's Sage ID and profile name, and the draft says so. It is read back as a member's Sage reads it before it is written.
 - For an account this PC joined, the role must have `ManageKit` (Owner, Admin). For an org id with no account behind it, anyone may make a file: who signed it is what a member trusts (§12).
 - `seq` is one more than the last kit this PC saved for the org id. Two admins who each save a kit must tell each other the number; the install part refuses an older one (known gap until kits live in a source).
+
+## 14. Opening a kit file on a member's PC (phase 4, core)
+
+`Runtime::kit_open(path)` and `Runtime::kit_install(path, answer)`, into Personal.
+
+- `kit_open` shows and installs nothing: the kit, the signer's fingerprint and the name they give, whether this person trusts that signer for the org id, the other signers they trust for it, how the kit stands to the installed one (new, same, newer, older), and the code it would run.
+- `kit_install` is refused unless the answer names the hash and the signer of the file as it is now (what was looked at is what is installed), the signer is trusted or the person says so now, and the kit is not older than the installed one. A kit that is refused leaves no trusted signer behind.
+- A skill and a context are written as text files into folders of Sage's own, through a hidden folder renamed into place; every path is checked again where it is written. A context becomes a Library collection every sol uses.
+- A stdio app is added only when the answer allows `app:<name>`. An http app is added as it is; its variables are the member's own.
+- Sage fetches no plugin. A marketplace plugin that Claude Code has installed on this PC is added with its hooks off unless the answer allows `plugin:<name>`; otherwise the report says to install it there. A plugin from a repository waits: fetching one commit of a repository is not built yet.
+- A sol is made once, switched off, in a folder of its own.
+- Nothing of the person's own is overwritten: an item whose name they use is left out and reported. What a kit put here is kept by id, so a later kit replaces only that.
+- The report lists what is installed, what waits and why, what was left out and why, and the variables this PC has no value for.
+- Known gaps: an item a later kit no longer has stays; `required` is not enforced yet.
 
 ## 10. Testing
 

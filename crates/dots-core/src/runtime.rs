@@ -327,6 +327,12 @@ pub struct Runtime {
     shutdown: CancellationToken,
 }
 
+/// What is kept for a kit's org id on a member's PC: the signers the person said are their
+/// admins, the last kit installed, and what kits put here.
+const KIT_TRUST: &str = "kit_trust";
+const KIT_ACCEPTED: &str = "kit_accepted";
+const KIT_ITEMS: &str = "kit_items";
+
 /// Where the number of the last kit saved for `org_id` is kept.
 fn kit_made_key(org_id: &str) -> String {
     format!("kit_made:{org_id}")
@@ -2668,6 +2674,449 @@ impl Runtime {
             hash: kit_hash(&text),
             signer: identity.fingerprint,
         })
+    }
+
+    /// Reads the kit file `path`: its signature by the key it names, every rule of a kit, and
+    /// the hash of the kit's text. Nothing is trusted or installed.
+    async fn kit_read(
+        &self,
+        path: &std::path::Path,
+    ) -> Result<(crate::accounts::KitFile, crate::accounts::Kit, String)> {
+        use crate::accounts::{kit_hash, parse_kit_file, MAX_KIT_FILE};
+        if tokio::fs::metadata(path).await?.len() > MAX_KIT_FILE as u64 {
+            return Err(Error::Invalid(
+                "it is not a Sage kit file: it is larger than 1 MiB".into(),
+            ));
+        }
+        let text = tokio::fs::read_to_string(path)
+            .await
+            .map_err(|_| Error::Invalid("it is not a Sage kit file: it is not text".into()))?;
+        let file = parse_kit_file(&text).map_err(|e| Error::Invalid(e.to_string()))?;
+        let opened = file.open().map_err(|e| Error::Invalid(e.to_string()))?;
+        let hash = kit_hash(&opened.text);
+        Ok((file, opened.kit, hash))
+    }
+
+    /// A JSON value kept for a kit's org id under `what`.
+    async fn kit_mark<T: serde::de::DeserializeOwned>(
+        &self,
+        what: &str,
+        org_id: &str,
+    ) -> Result<Option<T>> {
+        Ok(self
+            .store
+            .marker(&format!("{what}:{org_id}"))
+            .await?
+            .and_then(|value| serde_json::from_value(value).ok()))
+    }
+
+    async fn set_kit_mark<T: serde::Serialize>(
+        &self,
+        what: &str,
+        org_id: &str,
+        value: &T,
+    ) -> Result<()> {
+        self.store
+            .set_marker(
+                &format!("{what}:{org_id}"),
+                &serde_json::to_value(value)?,
+                false,
+            )
+            .await
+    }
+
+    /// The kit file `path` as the person is shown it before they say yes (account kit spec
+    /// §7 and §12): the kit, who signed it and whether this person trusts that signer, how it
+    /// stands to the kit installed before, and the code it would run. Nothing is installed.
+    pub async fn kit_open(&self, path: &std::path::Path) -> Result<crate::accounts::KitOffer> {
+        use crate::accounts::{
+            code_items, AcceptedMark, KitOffer, KnownSigner, OfferState, TrustedSigner,
+        };
+        let (file, kit, hash) = self.kit_read(path).await?;
+        let trusted: Vec<TrustedSigner> = self
+            .kit_mark(KIT_TRUST, &kit.org_id)
+            .await?
+            .unwrap_or_default();
+        let accepted: Option<AcceptedMark> = self.kit_mark(KIT_ACCEPTED, &kit.org_id).await?;
+        let state = match &accepted {
+            None => OfferState::New,
+            Some(last) if last.seq == kit.seq && last.hash == hash => OfferState::Same,
+            Some(last) if kit.seq > last.seq => OfferState::Newer,
+            Some(_) => OfferState::Older,
+        };
+        let mut other_signers = Vec::new();
+        for signer in trusted.iter().filter(|t| t.key != file.signer_key) {
+            other_signers.push(KnownSigner {
+                fingerprint: crate::vault::org::key_fingerprint(&signer.key)?,
+                name: signer.name.clone(),
+            });
+        }
+        Ok(KitOffer {
+            code: code_items(&kit),
+            hash,
+            signer_fingerprint: crate::vault::org::key_fingerprint(&file.signer_key)?,
+            trusted: trusted.iter().any(|t| t.key == file.signer_key),
+            signer_key: file.signer_key,
+            signer_name: file.signer_name,
+            other_signers,
+            last_seq: accepted.map(|last| last.seq),
+            state,
+            kit,
+        })
+    }
+
+    /// Installs the kit file `path` after the person's yes (spec §7 and §12), into Personal.
+    /// Refused unless it is the file they looked at (`answer.hash`, `answer.signer_key`), its
+    /// signer is one they said is their admin or say so now, and it is not older than the kit
+    /// installed before. A stdio app and a plugin's hooks are installed only when `answer.run`
+    /// names them. Nothing of the person's own is overwritten: an item whose name they
+    /// already use is left out and reported.
+    pub async fn kit_install(
+        &self,
+        path: &std::path::Path,
+        answer: crate::accounts::KitAnswer,
+    ) -> Result<crate::accounts::KitInstalled> {
+        use crate::accounts::{
+            app_key, plugin_key, write_folder, AcceptedMark, KitInstalled, KitItem, KitServer,
+            PluginFrom, TrustedSigner,
+        };
+        use crate::library::{
+            ContextConfig, LibraryConfig, McpServerConfig, PluginConfig, SkillConfig,
+        };
+        use std::collections::BTreeMap;
+        const TAKEN: &str = "you already have one of that name; yours was left as it is";
+
+        let _one_at_a_time = self.import_lock.lock().await;
+        let (file, kit, hash) = self.kit_read(path).await?;
+        if hash != answer.hash || file.signer_key != answer.signer_key {
+            return Err(Error::Conflict(
+                "the kit file changed since you looked at it; open it again".into(),
+            ));
+        }
+        let org_id = kit.org_id.clone();
+        let mut trusted: Vec<TrustedSigner> =
+            self.kit_mark(KIT_TRUST, &org_id).await?.unwrap_or_default();
+        let known = trusted.iter().any(|t| t.key == file.signer_key);
+        if !known && !answer.trust_signer {
+            return Err(Error::NotAllowed(
+                "this kit is signed by someone you have not said is your admin".into(),
+            ));
+        }
+        let accepted: Option<AcceptedMark> = self.kit_mark(KIT_ACCEPTED, &org_id).await?;
+        let same = accepted
+            .as_ref()
+            .is_some_and(|last| last.seq == kit.seq && last.hash == hash);
+        if !same {
+            kit.check_seq(accepted.as_ref().map(|last| last.seq))
+                .map_err(|e| Error::Invalid(e.to_string()))?;
+        }
+        // Only now: a kit that was refused leaves no trusted signer behind.
+        if !known {
+            trusted.push(TrustedSigner {
+                key: file.signer_key.clone(),
+                name: file.signer_name.clone(),
+                at: self.clock.now().to_rfc3339(),
+            });
+            self.set_kit_mark(KIT_TRUST, &org_id, &trusted).await?;
+        }
+
+        let mut items: Vec<KitItem> = self.kit_mark(KIT_ITEMS, &org_id).await?.unwrap_or_default();
+        let mut report = KitInstalled {
+            org_id: org_id.clone(),
+            seq: kit.seq,
+            ..KitInstalled::default()
+        };
+        let allowed = |key: String| answer.run.contains(&key);
+        let mine = |items: &[KitItem], kind: &str, name: &str| {
+            items
+                .iter()
+                .find(|item| item.kind == kind && item.name == name)
+                .map(|item| item.id.clone())
+        };
+        let folder = |root: PathBuf,
+                      name: String,
+                      files: BTreeMap<String, String>,
+                      replace: bool| async move {
+            tokio::task::spawn_blocking(move || write_folder(&root, &name, &files, replace))
+                .await
+                .map_err(|e| Error::Other(format!("writing the kit's files failed: {e}")))?
+        };
+
+        // Skills and context: text files, in folders of Sage's own.
+        let skills_root = self.data_dir.join(SKILLS_DIR);
+        let context_root = self.data_dir.join("kit-context").join(&org_id);
+        // Each as its kind, its Library kind, its name, where it goes and its files.
+        let mut folders = Vec::new();
+        for skill in &kit.skills {
+            folders.push((
+                "skill",
+                LibraryKind::Skill,
+                skill.name.clone(),
+                skills_root.clone(),
+                skill.files.clone(),
+            ));
+        }
+        for context in &kit.context {
+            folders.push((
+                "context",
+                LibraryKind::Context,
+                context.name.clone(),
+                context_root.clone(),
+                BTreeMap::from([(format!("{}.md", context.name), context.text.clone())]),
+            ));
+        }
+        for (kind, library_kind, name, root, files) in folders {
+            let existing = self.store.find_library_item(library_kind, &name).await?;
+            let own = mine(&items, kind, &name);
+            match existing {
+                Some(item) if own.as_deref() == Some(item.id.as_str()) => {
+                    match folder(root, name.clone(), files, true).await {
+                        Ok(_) => report.done(kind, &name),
+                        Err(e) => report.skip(kind, &name, e.to_string()),
+                    }
+                }
+                Some(_) => report.skip(kind, &name, TAKEN),
+                None => {
+                    let dir = match folder(root, name.clone(), files, false).await {
+                        Ok(dir) => dir,
+                        Err(Error::Conflict(_)) => {
+                            report.skip(kind, &name, TAKEN);
+                            continue;
+                        }
+                        Err(e) => {
+                            report.skip(kind, &name, e.to_string());
+                            continue;
+                        }
+                    };
+                    let path = dir.to_string_lossy().into_owned();
+                    let config = if kind == "skill" {
+                        LibraryConfig::Skill(SkillConfig { path })
+                    } else {
+                        LibraryConfig::Context(ContextConfig {
+                            path,
+                            description: format!("From the kit of {org_id}."),
+                            every_dot: true,
+                        })
+                    };
+                    match self.library.add(&name, config, None).await {
+                        Ok(item) => {
+                            items.retain(|i| !(i.kind == kind && i.name == name));
+                            items.push(KitItem {
+                                kind: kind.to_string(),
+                                name: name.clone(),
+                                id: item.id,
+                            });
+                            report.done(kind, &name);
+                        }
+                        Err(e) => {
+                            let _ = tokio::fs::remove_dir_all(&dir).await;
+                            report.skip(kind, &name, e.to_string());
+                        }
+                    }
+                }
+            }
+        }
+
+        // Apps: one that starts a program waits for a yes by name.
+        for app in &kit.apps {
+            let name = &app.name;
+            let config = LibraryConfig::McpServer(match &app.server {
+                KitServer::Stdio { command, args, env } => {
+                    if !allowed(app_key(name)) {
+                        report.wait(
+                            "app",
+                            name,
+                            "it starts a program on this PC; allow it by name to install it",
+                        );
+                        continue;
+                    }
+                    McpServerConfig::Stdio {
+                        command: command.clone(),
+                        args: args.clone(),
+                        cwd: None,
+                        env: env.clone(),
+                    }
+                }
+                KitServer::Http { url, headers } => McpServerConfig::Http {
+                    url: url.clone(),
+                    headers: headers.clone(),
+                },
+            });
+            let existing = self
+                .store
+                .find_library_item(LibraryKind::McpServer, name)
+                .await?;
+            let own = mine(&items, "app", name);
+            let made = match existing {
+                Some(item) if own.as_deref() == Some(item.id.as_str()) => {
+                    if item.config == config {
+                        Ok(None)
+                    } else {
+                        self.library.update(&item.id, config).await.map(|_| None)
+                    }
+                }
+                Some(_) => {
+                    report.skip("app", name, TAKEN);
+                    continue;
+                }
+                None => self.library.add(name, config, None).await.map(Some),
+            };
+            match made {
+                Ok(new) => {
+                    if let Some(item) = new {
+                        items.retain(|i| !(i.kind == "app" && &i.name == name));
+                        items.push(KitItem {
+                            kind: "app".into(),
+                            name: name.clone(),
+                            id: item.id,
+                        });
+                    }
+                    report.done("app", name);
+                }
+                Err(e) => report.skip("app", name, e.to_string()),
+            }
+        }
+
+        // Plugins: Sage fetches none. One that Claude Code has installed is added, with its
+        // hooks off until the person allows them.
+        let installed = self.library.installed_plugins();
+        for plugin in &kit.plugins {
+            let name = &plugin.name;
+            let (plug, marketplace) = match &plugin.from {
+                PluginFrom::Repo { source, commit } => {
+                    report.wait(
+                        "plugin",
+                        name,
+                        format!(
+                            "this Sage cannot fetch a plugin from a repository yet: {source} at {}",
+                            commit.get(..7).unwrap_or(commit)
+                        ),
+                    );
+                    continue;
+                }
+                PluginFrom::Marketplace {
+                    plugin,
+                    marketplace,
+                    ..
+                } => (plugin, marketplace),
+            };
+            let existing = self
+                .store
+                .find_library_item(LibraryKind::Plugin, name)
+                .await?;
+            let own = mine(&items, "plugin", name);
+            match existing {
+                // As the person has it now: its hooks stay as they set them.
+                Some(item) if own.as_deref() == Some(item.id.as_str()) => {
+                    report.done("plugin", name);
+                    continue;
+                }
+                Some(_) => {
+                    report.skip("plugin", name, TAKEN);
+                    continue;
+                }
+                None => {}
+            }
+            let id = format!("{plug}@{marketplace}");
+            let Some(found) = installed.iter().find(|p| p.id == id && p.exists) else {
+                report.wait(
+                    "plugin",
+                    name,
+                    format!(
+                        "install {plug} from the {marketplace} marketplace in Claude Code, then \
+                         open the kit again"
+                    ),
+                );
+                continue;
+            };
+            let run_hooks = plugin.hooks && allowed(plugin_key(name));
+            let config = LibraryConfig::Plugin(PluginConfig {
+                path: found.install_path.to_string_lossy().into_owned(),
+                installed_id: Some(id),
+                run_hooks,
+            });
+            match self.library.add(name, config, None).await {
+                Ok(item) => {
+                    items.push(KitItem {
+                        kind: "plugin".into(),
+                        name: name.clone(),
+                        id: item.id,
+                    });
+                    report.done("plugin", name);
+                    if plugin.hooks && !run_hooks {
+                        report.wait(
+                            "plugin",
+                            name,
+                            "it is installed with its hooks off; allow them by name to turn them on",
+                        );
+                    }
+                }
+                Err(e) => report.skip("plugin", name, e.to_string()),
+            }
+        }
+
+        // Sols: made once, switched off, in a folder of their own. A later kit does not change
+        // a sol the person has.
+        let library: Vec<(LibraryKind, String)> = self
+            .store
+            .list_library_items()
+            .await?
+            .into_iter()
+            .map(|item| (item.kind(), item.name))
+            .collect();
+        for sol in &kit.sols {
+            if let Some(id) = mine(&items, "sol", &sol.name) {
+                if self.store.get_dot(&id).await.is_ok() {
+                    report.done("sol", &sol.name);
+                    continue;
+                }
+            }
+            let mut spec = match sol.spec() {
+                Ok(spec) => spec,
+                Err(why) => {
+                    report.skip("sol", &sol.name, why);
+                    continue;
+                }
+            };
+            spec.name = sol.name.clone();
+            let _ = crate::sol_file::fit(&mut spec, &library);
+            match self.create_dot(spec, None, None).await {
+                Ok(dot) => {
+                    items.retain(|i| !(i.kind == "sol" && i.name == sol.name));
+                    items.push(KitItem {
+                        kind: "sol".into(),
+                        name: sol.name.clone(),
+                        id: dot.id,
+                    });
+                    report.done("sol", &sol.name);
+                }
+                Err(Error::Conflict(_)) => report.skip("sol", &sol.name, TAKEN),
+                Err(e) => report.skip("sol", &sol.name, e.to_string()),
+            }
+        }
+
+        let names: Vec<String> = kit.env.iter().map(|v| v.name.clone()).collect();
+        report.missing_variables = self
+            .library
+            .environment_variables(&names)
+            .await?
+            .into_iter()
+            .filter(|variable| !variable.set)
+            .map(|variable| variable.name)
+            .collect();
+
+        self.set_kit_mark(KIT_ITEMS, &org_id, &items).await?;
+        self.set_kit_mark(
+            KIT_ACCEPTED,
+            &org_id,
+            &AcceptedMark {
+                seq: kit.seq,
+                hash,
+                signer: file.signer_key,
+            },
+        )
+        .await?;
+        Ok(report)
     }
 
     /// The number of the last kit this PC saved for `org_id`; 0 before the first.
