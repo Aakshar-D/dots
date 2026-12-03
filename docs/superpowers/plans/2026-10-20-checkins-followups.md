@@ -9,7 +9,7 @@
 
 ## Global Constraints
 
-- Repository root `C:/Users/shrad/OneDrive/Documents/LOQ/Dots/dots`, branch `feat/checkins-followups`; all commands run from the root unless a step says otherwise. Never commit to `master`. `git add` names its files: never `git add -A` or `git add .`. No `Co-Authored-By` or other AI trailer in any commit message.
+- Repository root `<repo>`, branch `feat/checkins-followups`; all commands run from the root unless a step says otherwise. Never commit to `master`. `git add` names its files: never `git add -A` or `git add .`. No `Co-Authored-By` or other AI trailer in any commit message.
 - Toolchain: Rust 1.95 stable; Bun 1.3 (`bun x`, not `bunx`); Windows 11, Git Bash. `cargo test -p dots-app` and clippy need `ui/dist`: in a fresh checkout run `bun install --frozen-lockfile`, then `bun x vite build` in `ui`, first.
 - A parallel developer changes this repository (approvals, scheduler). Shared files get list entries, match arms, one-line calls and the `Arc`'d thread lock only; logic goes in the new modules `checkins.rs`, `followups.rs`, `store/messages.rs`, `store/follow_ups.rs`, `engine/local/tools/checkins.rs` and new UI files. `scheduler.rs` is not changed.
 - One migration, `0008_checkins.sql` (Task 1; Task 2 appends to it). Before the branch is merged: `git fetch origin && git ls-tree --name-only origin/master crates/dots-core/migrations/`; if `0008_*` is taken, rename the file to the next free number and rename `upgrade_0008` and `finish_0008` with it.
