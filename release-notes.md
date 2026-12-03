@@ -1,9 +1,7 @@
-<!-- dots:notes 0.5.7 -->
-- Sage has a Code screen, opened from the icon at the top of the rail: a sol's folder as a file tree, files in tabs, and an editor that will not save over a file that changed underneath it (#143)
-- On the Code screen, a run's changes show as a diff, side by side or in one column, and can be marked reviewed from there (#144)
-- The Code screen has a terminal in the sol's folder. Sage asks you before it opens one (#145)
-- The Code screen searches in files, marks changed files in the tree, and can make, rename and delete files. A delete asks first (#146)
-- The Code screen gives language help (problems, completions, hover) for Rust, TypeScript, Python and Go when that language's server is installed on your computer. Sage installs none and asks before it starts one (#147)
-- Open Sage has a box to type in. A typed message counts as a spoken one, a pasted link or path is kept letter for letter, and the paperclip attaches up to five documents for Sage to read (#148)
-- "Import agents" brings in agents from anywhere: add another project's folder, another app's agents folder, or single agent files, and each one you pick becomes a sol in a folder of its own. A model that is not Claude's gives the default model, and tools Sage does not know are left out and named (#149)
-- A sol can be saved as a file from its editor and imported into Sage on another computer. It comes back switched off, without variables and without the right to make sols, whatever the file says (#149)
+<!-- dots:notes 0.5.8 -->
+- Settings, Account has a Team kit section. An admin makes one signed kit file from their own skills, plugins, apps, rules, variable names and sols, and everyone else opens that file to get them (#151 to #156)
+- A kit never carries a variable's value, a sign-in, or a folder of the admin's PC. Before a kit is saved Sage checks it: a secret or the admin's home folder stops the save, and the PC's user name, PC name, email, other local folders and private network addresses are shown and need the admin's yes, one by one (#151, #154, #156)
+- Opening a kit installs nothing. You see who signed it by their Sage ID and what it holds, and you trust a signer once, after your admin has read their Sage ID to you. Sage asks again in its own window before anything is installed (#155, #156)
+- Anything in a kit that would run on your PC (an app's program, a plugin, a sol with wide rights) is left waiting unless you allow it by name. A kit's sol comes switched off (#155, #156)
+- A kit older than the one installed, a changed kit file, and a kit for a joined account signed by neither its owner nor an admin are refused (#155, #156)
+- Not in this release: Sage does not download a kit's plugins for you, and a kit travels as a file you pass on yourself, not through the account's source
