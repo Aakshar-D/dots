@@ -5,6 +5,7 @@ pub mod api_keys;
 pub mod edit;
 pub mod guardrails;
 mod identity;
+pub mod kit;
 mod membership;
 mod permissions;
 mod request;
@@ -19,6 +20,12 @@ pub use guardrails::{
 pub use identity::{
     ensure_identity, identity, set_profile, sign_with_identity, Identity, IDENTITY_SECRET,
     MAX_EMAIL, MAX_PROFILE_NAME,
+};
+pub use kit::{
+    device_details_in, kit_envelope, kit_hash, parse_kit, secrets_in, verify_kit, AcceptedKit,
+    Device, Kit, KitApp, KitContext, KitError, KitPlugin, KitServer, KitSkill, KitSol, KitVariable,
+    Leak, LeakKind, KIT_ENVELOPE_VERSION, KIT_VERSION, MAX_KIT_BYTES, MAX_KIT_FILE_BYTES,
+    MAX_KIT_ITEMS, MAX_KIT_NOTE, MAX_SKILL_FILES,
 };
 pub use membership::{Membership, NotMember};
 pub use permissions::{
