@@ -1,9 +1,11 @@
+pub mod found;
 pub mod github;
 pub mod link;
 pub mod unpack;
 
 use serde::{Deserialize, Serialize};
 
+pub use found::{find, hook_commands, CannotAdd, Findings, Found, FoundKind, PLUGIN_MAX};
 pub use github::{GitHub, Resolved};
 pub use link::{parse_link, LinkAt, RepoLink};
 

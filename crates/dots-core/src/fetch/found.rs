@@ -1,0 +1,803 @@
+//! What an unpacked folder can add to the Library: plugins (a root plugin or the folders a
+//! `marketplace.json` lists) and MCP servers (a bare `.mcp.json`, a registry `server.json`).
+//! Everything here is read from someone else's files: each JSON file is capped, wrong types
+//! are never a panic, and no path from a file leaves the folder. Nothing in `Findings` holds
+//! the folder's own path or name, only names from the repository and paths relative to it.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::kit::plugin::{self, with_root};
+use crate::library::{check_name, LibraryConfig, LibraryKind, McpServerConfig};
+use crate::{Error, Result};
+
+/// A plugin folder over this cannot be added.
+pub const PLUGIN_MAX: u64 = 50 * 1024 * 1024;
+/// The most of one JSON file this module reads.
+const JSON_MAX: u64 = 1024 * 1024;
+
+#[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug)]
+#[serde(rename_all = "snake_case")]
+pub enum FoundKind {
+    Plugin,
+    Server,
+}
+
+#[derive(Serialize, Clone, PartialEq, Debug)]
+pub struct Found {
+    /// `plugin:<folder>` (`plugin:` at the root), `server:.mcp.json#<name>` or
+    /// `server:server.json#<name>`.
+    pub key: String,
+    pub kind: FoundKind,
+    /// The proposed Library name; it passes `check_name`.
+    pub name: String,
+    /// Counts for a plugin, the command line or the url for a server.
+    pub summary: String,
+    /// A plugin's folder, relative with `/`; empty for a server.
+    pub folder: String,
+    /// An npx or uvx server: its code is not in the repository.
+    pub registry_package: bool,
+}
+
+#[derive(Serialize, Clone, PartialEq, Eq, Debug)]
+pub struct CannotAdd {
+    pub name: String,
+    pub why: String,
+}
+
+#[derive(Serialize, Clone, PartialEq, Debug, Default)]
+pub struct Findings {
+    pub found: Vec<Found>,
+    pub cannot_add: Vec<CannotAdd>,
+}
+
+// ---- reading files ----
+
+/// The JSON file at `path`: `Ok(None)` when there is none (or it is not a regular file), an
+/// error text when it is over 1 MiB or does not parse.
+fn read_capped(path: &Path) -> std::result::Result<Option<Value>, String> {
+    let meta = match fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(_) => return Ok(None),
+    };
+    if !meta.is_file() {
+        return Ok(None);
+    }
+    if meta.len() > JSON_MAX {
+        return Err("it is larger than 1 MiB".into());
+    }
+    let raw = fs::read_to_string(path).map_err(|_| "it cannot be read".to_string())?;
+    serde_json::from_str(raw.trim_start_matches('\u{feff}'))
+        .map(Some)
+        .map_err(|e| format!("it is not valid JSON ({e})"))
+}
+
+/// The parts of a relative path written with `/` or `\`, without empty and `.` parts. An error
+/// text when it is absolute, names a drive, or has a `..` part.
+fn relative_parts(text: &str) -> std::result::Result<Vec<String>, &'static str> {
+    if text.contains(':') {
+        return Err("is an address or names a drive");
+    }
+    if text.starts_with('/') || text.starts_with('\\') {
+        return Err("is an absolute path");
+    }
+    let mut parts = Vec::new();
+    for part in text.split(['/', '\\']) {
+        match part {
+            "" | "." => {}
+            ".." => return Err("leaves the repository"),
+            p => parts.push(p.to_string()),
+        }
+    }
+    Ok(parts)
+}
+
+/// `root` joined with `parts` when every step is a real folder (not a link) inside it.
+fn real_folder(root: &Path, parts: &[String]) -> Option<PathBuf> {
+    let mut path = root.to_path_buf();
+    for part in parts {
+        path.push(part);
+        let meta = fs::symlink_metadata(&path).ok()?;
+        if !meta.is_dir() {
+            return None;
+        }
+    }
+    Some(path)
+}
+
+/// The size of the regular files under `dir`; stops once it is over `PLUGIN_MAX`.
+fn folder_size(dir: &Path) -> u64 {
+    let mut total = 0u64;
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&d) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let Ok(meta) = fs::symlink_metadata(entry.path()) else {
+                continue;
+            };
+            if meta.is_file() {
+                total += meta.len();
+                if total > PLUGIN_MAX {
+                    return total;
+                }
+            } else if meta.is_dir() {
+                stack.push(entry.path());
+            }
+        }
+    }
+    total
+}
+
+// ---- names ----
+
+/// `name` made valid for `kind`: characters the rule does not allow become `-` (a run by one),
+/// the ends are trimmed, it is cut to the rule's length; empty becomes `plugin` or `server`.
+fn valid_name(kind: LibraryKind, name: &str) -> String {
+    let server = kind == LibraryKind::McpServer;
+    let (fallback, max) = if server {
+        ("server", crate::library::MAX_SERVER_NAME)
+    } else {
+        ("plugin", crate::library::MAX_ITEM_NAME)
+    };
+    let mut out = String::new();
+    let mut last_dash = false;
+    for c in name.chars() {
+        let c = if server { c.to_ascii_lowercase() } else { c };
+        let ok = c.is_ascii_alphanumeric() || c == '-' || c == '_' || (!server && c == '.');
+        if ok {
+            // `__` is not allowed in a server name.
+            if server && c == '_' && out.ends_with('_') {
+                continue;
+            }
+            out.push(c);
+            last_dash = false;
+        } else if !last_dash {
+            out.push('-');
+            last_dash = true;
+        }
+    }
+    let trim = |s: &str| {
+        s.trim_matches(|c| c == '-' || c == '_' || c == '.')
+            .to_string()
+    };
+    let mut out = trim(&out);
+    if out.len() > max {
+        out.truncate(max);
+        out = trim(&out);
+    }
+    if out.is_empty() {
+        out = fallback.into();
+    }
+    if check_name(kind, &out).is_err() {
+        // only the reserved `dots` can still fail
+        out = format!("{out}-{fallback}");
+    }
+    out
+}
+
+/// ` (named "x")` when the proposed name differs from the original.
+fn named(original: &str, proposed: &str) -> String {
+    if original == proposed {
+        String::new()
+    } else {
+        format!(" (named \"{}\")", original.escape_default())
+    }
+}
+
+fn count(n: usize, one: &str, many: &str) -> Option<String> {
+    match n {
+        0 => None,
+        1 => Some(format!("1 {one}")),
+        n => Some(format!("{n} {many}")),
+    }
+}
+
+// ---- plugins ----
+
+fn manifest_name(dir: &Path) -> Option<String> {
+    let v = read_capped(&dir.join(".claude-plugin").join("plugin.json"))
+        .ok()
+        .flatten()?;
+    let name = v.get("name")?.as_str()?.trim();
+    (!name.is_empty()).then(|| name.to_string())
+}
+
+fn cannot(name: &str, why: impl Into<String>) -> CannotAdd {
+    CannotAdd {
+        name: name.to_string(),
+        why: why.into(),
+    }
+}
+
+/// The plugin in `parts` below `root`. `fallback` is the name when its manifest has none.
+fn plugin_found(
+    root: &Path,
+    parts: &[String],
+    fallback: &str,
+) -> std::result::Result<Found, CannotAdd> {
+    let dir = real_folder(root, parts).unwrap_or_else(|| root.to_path_buf());
+    let original = manifest_name(&dir).unwrap_or_else(|| fallback.to_string());
+    let name = valid_name(LibraryKind::Plugin, &original);
+    if folder_size(&dir) > PLUGIN_MAX {
+        return Err(cannot(&name, "it is larger than 50 MB"));
+    }
+    let info = plugin::read_plugin(&dir).map_err(|_| cannot(&name, "its folder cannot be read"))?;
+    let counts: Vec<String> = [
+        count(info.skills.len(), "skill", "skills"),
+        count(info.commands.len(), "command", "commands"),
+        count(info.agents.len(), "agent", "agents"),
+        count(info.servers.len(), "MCP server", "MCP servers"),
+        info.has_hooks.then(|| "hooks".to_string()),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    let summary = if counts.is_empty() {
+        "nothing listed".to_string()
+    } else {
+        counts.join(", ")
+    };
+    Ok(Found {
+        key: format!("plugin:{}", parts.join("/")),
+        kind: FoundKind::Plugin,
+        name: name.clone(),
+        summary: format!("{summary}{}", named(&original, &name)),
+        folder: parts.join("/"),
+        registry_package: false,
+    })
+}
+
+fn is_plugin_folder(dir: &Path) -> bool {
+    dir.join(".claude-plugin").join("plugin.json").is_file()
+        || ["skills", "commands", "agents", "hooks"]
+            .iter()
+            .any(|d| dir.join(d).is_dir())
+}
+
+fn marketplace(root: &Path, repo: &str, list: &[Value], out: &mut Findings) {
+    for entry in list {
+        let entry_name = entry
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|n| !n.is_empty());
+        let label = entry_name.unwrap_or("(unnamed plugin)");
+        let source = entry.get("source");
+        let text = match source {
+            Some(Value::String(s)) => s.as_str(),
+            Some(Value::Object(o)) => {
+                let address = ["repo", "url", "path"]
+                    .iter()
+                    .find_map(|k| o.get(*k).and_then(Value::as_str))
+                    .map(String::from)
+                    .unwrap_or_else(|| Value::Object(o.clone()).to_string());
+                out.cannot_add.push(cannot(
+                    label,
+                    format!(
+                        "its source is in another place ({address}), which Sage does not follow"
+                    ),
+                ));
+                continue;
+            }
+            _ => {
+                out.cannot_add.push(cannot(label, "it names no source"));
+                continue;
+            }
+        };
+        let parts = match relative_parts(text) {
+            Ok(p) => p,
+            Err(reason) => {
+                out.cannot_add.push(cannot(
+                    label,
+                    format!(
+                        "its source \"{text}\" {reason} and is not a folder of this repository"
+                    ),
+                ));
+                continue;
+            }
+        };
+        if real_folder(root, &parts).is_none() {
+            out.cannot_add.push(cannot(
+                label,
+                format!("its source \"{text}\" is not a folder of this repository"),
+            ));
+            continue;
+        }
+        let fallback = entry_name
+            .map(String::from)
+            .or_else(|| parts.last().cloned())
+            .unwrap_or_else(|| repo.to_string());
+        let key = format!("plugin:{}", parts.join("/"));
+        if out.found.iter().any(|f| f.key == key) {
+            continue;
+        }
+        match plugin_found(root, &parts, &fallback) {
+            Ok(f) => out.found.push(f),
+            Err(c) => out.cannot_add.push(c),
+        }
+    }
+}
+
+// ---- servers ----
+
+fn command_line(config: &McpServerConfig) -> String {
+    match config {
+        McpServerConfig::Stdio { command, args, .. } => std::iter::once(command.as_str())
+            .chain(args.iter().map(String::as_str))
+            .collect::<Vec<_>>()
+            .join(" "),
+        McpServerConfig::Http { url, .. } => url.clone(),
+    }
+}
+
+fn runs_from_registry(config: &McpServerConfig) -> bool {
+    match config {
+        McpServerConfig::Stdio { command, .. } => {
+            let file = command.rsplit(['/', '\\']).next().unwrap_or(command);
+            let stem = file.split('.').next().unwrap_or(file).to_ascii_lowercase();
+            stem == "npx" || stem == "uvx"
+        }
+        McpServerConfig::Http { .. } => false,
+    }
+}
+
+fn mcp_json_servers(root: &Path, out: &mut Findings) {
+    let value = match read_capped(&root.join(".mcp.json")) {
+        Ok(Some(v)) => v,
+        Ok(None) => return,
+        Err(e) => {
+            out.cannot_add.push(cannot(".mcp.json", e));
+            return;
+        }
+    };
+    let Some(map) = plugin::servers_object(&value) else {
+        out.cannot_add
+            .push(cannot(".mcp.json", "it is not an object"));
+        return;
+    };
+    for (server, entry) in map {
+        match plugin::server_config(entry) {
+            Ok(config) => out.found.push(Found {
+                key: format!("server:.mcp.json#{server}"),
+                kind: FoundKind::Server,
+                name: valid_name(LibraryKind::McpServer, server),
+                summary: format!(
+                    "{}{}",
+                    command_line(&config),
+                    named(server, &valid_name(LibraryKind::McpServer, server))
+                ),
+                folder: String::new(),
+                registry_package: runs_from_registry(&config),
+            }),
+            Err(e) => out.cannot_add.push(cannot(server, e)),
+        }
+    }
+}
+
+fn safe_token(text: &str) -> bool {
+    !text.is_empty()
+        && !text.starts_with('-')
+        && text
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "@/._+-".contains(c))
+}
+
+/// An environment-variable style name: upper case, `-` as `_`.
+fn upper(text: &str) -> String {
+    text.chars()
+        .map(|c| {
+            if c == '-' {
+                '_'
+            } else {
+                c.to_ascii_uppercase()
+            }
+        })
+        .collect()
+}
+
+fn str_field<'a>(obj: &'a Value, keys: &[&str]) -> Option<&'a str> {
+    keys.iter()
+        .find_map(|k| obj.get(*k).and_then(Value::as_str))
+}
+
+/// The server a registry `server.json` describes: its proposed name, its config and whether it
+/// comes from a package registry. An error text says why it cannot be added.
+fn registry_server(value: &Value) -> std::result::Result<(String, McpServerConfig, bool), String> {
+    let full = value.get("name").and_then(Value::as_str).unwrap_or("");
+    let original = full.rsplit('/').next().unwrap_or("");
+    let name = valid_name(LibraryKind::McpServer, original);
+    let slot = upper(&name);
+
+    let (config, registry) = if let Some(remote) = value
+        .get("remotes")
+        .and_then(Value::as_array)
+        .and_then(|r| r.first())
+    {
+        let kind = str_field(remote, &["type"]).unwrap_or("");
+        if kind != "streamable-http" && kind != "sse" {
+            return Err(format!(
+                "its remote uses {kind:?}, which Sage does not support"
+            ));
+        }
+        let url = str_field(remote, &["url"]).ok_or("its remote has no url")?;
+        let mut headers = BTreeMap::new();
+        for h in remote
+            .get("headers")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+        {
+            let Some(hname) = str_field(h, &["name"]) else {
+                continue;
+            };
+            let value = match str_field(h, &["value"]) {
+                Some(v) => v.to_string(),
+                None => format!("${{{slot}_{}}}", upper(hname)),
+            };
+            headers.insert(hname.to_string(), value);
+        }
+        (
+            McpServerConfig::Http {
+                url: url.to_string(),
+                headers,
+            },
+            false,
+        )
+    } else {
+        let mut reason = String::from("it has no remote and no npm or pypi package");
+        let mut chosen = None;
+        for (i, pkg) in value
+            .get("packages")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .enumerate()
+        {
+            let kind = str_field(pkg, &["registryType", "registry_type"]).unwrap_or("");
+            let id = str_field(pkg, &["identifier", "name"]).unwrap_or("");
+            let version = str_field(pkg, &["version"]).unwrap_or("");
+            let problem = if kind != "npm" && kind != "pypi" {
+                Some(format!("package {kind:?} is not an npm or pypi package"))
+            } else if let Some(t) = pkg
+                .get("transport")
+                .and_then(|t| t.get("type"))
+                .and_then(Value::as_str)
+                .filter(|t| *t != "stdio")
+            {
+                Some(format!("package {id:?} uses the transport {t:?}"))
+            } else if !safe_token(id) {
+                Some(format!("package name {id:?} is not a plain package name"))
+            } else if version.is_empty() {
+                Some(format!("package {id:?} has no version"))
+            } else if !safe_token(version) {
+                Some(format!(
+                    "package {id:?} has a version {version:?} that is not plain"
+                ))
+            } else {
+                None
+            };
+            match problem {
+                None => {
+                    chosen = Some((kind == "npm", id, version, pkg));
+                    break;
+                }
+                Some(p) if i == 0 => reason = p,
+                Some(_) => {}
+            }
+        }
+        let (npm, id, version, pkg) = chosen.ok_or(reason)?;
+        let mut env = BTreeMap::new();
+        for v in pkg
+            .get("environmentVariables")
+            .or_else(|| pkg.get("environment_variables"))
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+        {
+            let Some(vname) = str_field(v, &["name"]) else {
+                continue;
+            };
+            let value = str_field(v, &["value"])
+                .map(String::from)
+                .unwrap_or_else(|| format!("${{{vname}}}"));
+            env.insert(vname.to_string(), value);
+        }
+        let (command, args) = if npm {
+            ("npx", vec!["-y".to_string(), format!("{id}@{version}")])
+        } else {
+            ("uvx", vec![format!("{id}=={version}")])
+        };
+        (
+            McpServerConfig::Stdio {
+                command: command.into(),
+                args,
+                cwd: None,
+                env,
+            },
+            true,
+        )
+    };
+    LibraryConfig::McpServer(config.clone())
+        .validate()
+        .map_err(|e| e.to_string())?;
+    Ok((name, config, registry))
+}
+
+fn server_json(root: &Path, out: &mut Findings) {
+    let value = match read_capped(&root.join("server.json")) {
+        Ok(Some(v)) => v,
+        Ok(None) => return,
+        Err(e) => {
+            out.cannot_add.push(cannot("server.json", e));
+            return;
+        }
+    };
+    match registry_server(&value) {
+        Ok((name, config, registry_package)) => out.found.push(Found {
+            key: format!("server:server.json#{name}"),
+            kind: FoundKind::Server,
+            summary: command_line(&config),
+            name,
+            folder: String::new(),
+            registry_package,
+        }),
+        Err(why) => {
+            let original = value
+                .get("name")
+                .and_then(Value::as_str)
+                .and_then(|n| n.rsplit('/').next())
+                .unwrap_or("server.json");
+            out.cannot_add.push(cannot(original, why));
+        }
+    }
+}
+
+// ---- find ----
+
+/// What the unpacked folder `root` can add. `repo` is the repository's name, the proposed name
+/// of a plugin at the root that has no manifest name. Order: `marketplace.json`'s entries, else
+/// a plugin at the root, else a bare `.mcp.json`; a registry `server.json` besides any of them.
+pub fn find(root: &Path, repo: &str) -> Findings {
+    let mut out = Findings::default();
+    let mut listed = false;
+    match read_capped(&root.join(".claude-plugin").join("marketplace.json")) {
+        Ok(Some(v)) => match v.get("plugins").and_then(Value::as_array) {
+            Some(list) => {
+                marketplace(root, repo, list, &mut out);
+                listed = true;
+            }
+            None => out
+                .cannot_add
+                .push(cannot("marketplace.json", "it lists no plugins")),
+        },
+        Ok(None) => {}
+        Err(e) => out.cannot_add.push(cannot("marketplace.json", e)),
+    }
+    if !listed {
+        if is_plugin_folder(root) {
+            match plugin_found(root, &[], repo) {
+                Ok(f) => out.found.push(f),
+                Err(c) => out.cannot_add.push(c),
+            }
+        } else {
+            mcp_json_servers(root, &mut out);
+        }
+    }
+    server_json(root, &mut out);
+    out
+}
+
+// ---- hooks ----
+
+fn collect_commands(value: &Value, file: &str, out: &mut Vec<(String, String)>) {
+    match value {
+        Value::Object(o) => {
+            if let Some(Value::String(c)) = o.get("command") {
+                out.push((file.to_string(), c.clone()));
+            }
+            for (k, v) in o {
+                if k != "command" {
+                    collect_commands(v, file, out);
+                }
+            }
+        }
+        Value::Array(a) => a.iter().for_each(|v| collect_commands(v, file, out)),
+        _ => {}
+    }
+}
+
+/// The commands a plugin's hooks would run, each with the file (relative, with `/`) that holds
+/// it: `hooks/hooks.json` and the manifest's `hooks`, which is an object or the path of a file
+/// inside the plugin. A file that cannot be read is listed with a note in place of a command.
+pub fn hook_commands(plugin: &Path) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let mut files: Vec<(String, Option<Value>)> = Vec::new();
+    paths_of(
+        &["hooks/hooks.json"],
+        plugin,
+        "hooks/hooks.json",
+        &mut out,
+        &mut files,
+    );
+
+    let manifest_rel = ".claude-plugin/plugin.json".to_string();
+    match read_capped(&plugin.join(&manifest_rel)) {
+        Ok(Some(m)) => match m.get("hooks") {
+            Some(Value::String(p)) => {
+                paths_of(&[p.as_str()], plugin, &manifest_rel, &mut out, &mut files)
+            }
+            Some(Value::Array(a)) => {
+                let paths: Vec<&str> = a.iter().filter_map(Value::as_str).collect();
+                paths_of(&paths, plugin, &manifest_rel, &mut out, &mut files);
+                for inline in a.iter().filter(|v| v.is_object()) {
+                    files.push((manifest_rel.clone(), Some(inline.clone())));
+                }
+            }
+            Some(obj @ Value::Object(_)) => files.push((manifest_rel.clone(), Some(obj.clone()))),
+            _ => {}
+        },
+        Ok(None) => {}
+        Err(e) => out.push((manifest_rel.clone(), format!("(file not read: {e})"))),
+    }
+
+    let mut commands = Vec::new();
+    for (rel, value) in files {
+        if let Some(v) = value {
+            collect_commands(&v, &rel, &mut commands);
+        }
+    }
+    out.extend(commands);
+    out
+}
+
+/// Hook files the manifest names by path: read when the path stays inside the plugin.
+fn paths_of(
+    paths: &[&str],
+    plugin: &Path,
+    manifest: &str,
+    out: &mut Vec<(String, String)>,
+    files: &mut Vec<(String, Option<Value>)>,
+) {
+    for p in paths {
+        let parts = match relative_parts(p) {
+            Ok(parts) if !parts.is_empty() => parts,
+            _ => {
+                out.push((
+                    manifest.to_string(),
+                    format!("(hooks file {p:?} is outside the plugin and not read)"),
+                ));
+                continue;
+            }
+        };
+        let rel = parts.join("/");
+        match read_capped(&plugin.join(&rel)) {
+            Ok(Some(v)) => files.push((rel, Some(v))),
+            Ok(None) => {}
+            Err(e) => out.push((rel, format!("(file not read: {e})"))),
+        }
+    }
+}
+
+// ---- server_config ----
+
+fn leaves(path: &str) -> bool {
+    relative_parts(path).is_err()
+}
+
+fn is_file(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|m| m.is_file())
+}
+
+/// The config of the server `key` names, read again from `root`, for the folder `copy` it will
+/// run from: `${CLAUDE_PLUGIN_ROOT}` is `copy`; a relative file the server starts from `root`
+/// makes `copy` its folder. `NotFound` when the key or the server is not there, `Invalid` for
+/// a folder of its own that is absolute or leaves `copy`.
+pub fn server_config(root: &Path, key: &str, copy: &Path) -> Result<McpServerConfig> {
+    let not_found = || Error::NotFound(format!("{key} is not in this repository"));
+    let (file, name) = key
+        .strip_prefix("server:")
+        .and_then(|k| k.split_once('#'))
+        .ok_or_else(|| Error::Invalid(format!("{key} is not a server")))?;
+    match file {
+        "server.json" => {
+            let value = read_capped(&root.join("server.json"))
+                .ok()
+                .flatten()
+                .ok_or_else(not_found)?;
+            match registry_server(&value) {
+                Ok((n, config, _)) if n == name => Ok(config),
+                _ => Err(not_found()),
+            }
+        }
+        ".mcp.json" => {
+            let value = read_capped(&root.join(".mcp.json"))
+                .ok()
+                .flatten()
+                .ok_or_else(not_found)?;
+            let entry = plugin::servers_object(&value)
+                .and_then(|m| m.get(name))
+                .ok_or_else(not_found)?;
+            let copy_text = copy.to_string_lossy();
+            let config = plugin::server_config(&with_root(entry, &copy_text))
+                .map_err(|e| Error::Invalid(format!("server {name}: {e}")))?;
+            place(root, copy, config)
+        }
+        _ => Err(not_found()),
+    }
+}
+
+fn place(root: &Path, copy: &Path, config: McpServerConfig) -> Result<McpServerConfig> {
+    let McpServerConfig::Stdio {
+        command,
+        args,
+        cwd,
+        env,
+    } = config
+    else {
+        return Ok(config);
+    };
+    let cwd = match cwd {
+        Some(own) => {
+            let path = Path::new(&own);
+            let inside = if path.is_absolute() {
+                path.starts_with(copy)
+                    && !path
+                        .components()
+                        .any(|c| matches!(c, std::path::Component::ParentDir))
+            } else {
+                !leaves(&own)
+            };
+            if !inside {
+                return Err(Error::Invalid(format!(
+                    "the server's folder {own:?} is not inside its plugin folder"
+                )));
+            }
+            Some(if path.is_absolute() {
+                own
+            } else {
+                let parts = relative_parts(&own).unwrap_or_default();
+                parts
+                    .iter()
+                    .fold(copy.to_path_buf(), |p, part| p.join(part))
+                    .to_string_lossy()
+                    .into_owned()
+            })
+        }
+        None => {
+            let starts_here = std::iter::once(&command).chain(args.iter()).any(|part| {
+                if part.starts_with('-') {
+                    return false;
+                }
+                let as_path = Path::new(part);
+                // `${CLAUDE_PLUGIN_ROOT}/s.js` is already under `copy`: look for `s.js` in `root`.
+                let relative = if as_path.is_absolute() {
+                    match as_path.strip_prefix(copy) {
+                        Ok(rest) => rest.to_string_lossy().into_owned(),
+                        Err(_) => return false,
+                    }
+                } else {
+                    part.clone()
+                };
+                match relative_parts(&relative) {
+                    Ok(parts) if !parts.is_empty() => {
+                        is_file(&parts.iter().fold(root.to_path_buf(), |p, x| p.join(x)))
+                    }
+                    _ => false,
+                }
+            });
+            starts_here.then(|| copy.to_string_lossy().into_owned())
+        }
+    };
+    Ok(McpServerConfig::Stdio {
+        command,
+        args,
+        cwd,
+        env,
+    })
+}

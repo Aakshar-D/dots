@@ -1,0 +1,455 @@
+use std::path::Path;
+
+use dots_core::fetch::found::{
+    find, hook_commands, server_config, Findings, FoundKind, PLUGIN_MAX,
+};
+use dots_core::library::{check_name, LibraryKind, McpServerConfig};
+use dots_core::Error;
+use serde_json::json;
+
+fn w(root: &Path, rel: &str, text: &str) {
+    let path = root.join(rel);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(path, text).unwrap();
+}
+
+fn skill(root: &Path, dir: &str, name: &str) {
+    w(
+        root,
+        &format!("{dir}/SKILL.md"),
+        &format!("---\nname: {name}\ndescription: does {name}\n---\nbody\n"),
+    );
+}
+
+fn keys(f: &Findings) -> Vec<String> {
+    f.found.iter().map(|x| x.key.clone()).collect()
+}
+
+#[test]
+fn a_plugin_at_the_root() {
+    let d = tempfile::tempdir().unwrap();
+    let r = d.path();
+    w(r, ".claude-plugin/plugin.json", r#"{"name":"house-tools"}"#);
+    skill(r, "skills/a", "a");
+    skill(r, "skills/b", "b");
+    skill(r, "skills/c", "c");
+    w(r, "commands/x.md", "x");
+    w(r, "commands/y.md", "y");
+    w(
+        r,
+        ".mcp.json",
+        r#"{"mcpServers":{"s":{"command":"node","args":["s.js"]}}}"#,
+    );
+    w(r, "hooks/hooks.json", "{}");
+    let f = find(r, "repo");
+    assert!(f.cannot_add.is_empty(), "{:?}", f.cannot_add);
+    assert_eq!(f.found.len(), 1);
+    let p = &f.found[0];
+    assert_eq!(p.key, "plugin:");
+    assert_eq!(p.kind, FoundKind::Plugin);
+    assert_eq!(p.name, "house-tools");
+    assert_eq!(p.summary, "3 skills, 2 commands, 1 MCP server, hooks");
+    assert_eq!(p.folder, "");
+    assert!(!p.registry_package);
+}
+
+#[test]
+fn a_plugin_with_no_manifest_takes_the_repositorys_name() {
+    let d = tempfile::tempdir().unwrap();
+    let root = d.path().join(".incoming-01ABC");
+    skill(&root, "skills/a", "a");
+    let f = find(&root, "house-tools");
+    assert_eq!(f.found.len(), 1);
+    assert_eq!(f.found[0].name, "house-tools");
+    assert_eq!(f.found[0].summary, "1 skill");
+    assert!(!serde_json::to_string(&f.found)
+        .unwrap()
+        .contains(".incoming"));
+}
+
+#[test]
+fn a_marketplace_lists_its_own_folders() {
+    let d = tempfile::tempdir().unwrap();
+    let r = d.path();
+    w(
+        r,
+        ".claude-plugin/marketplace.json",
+        r#"{"name":"m","plugins":[
+            {"name":"a","source":"./plugins/a"},
+            {"name":"b-entry","source":"plugins/b"}]}"#,
+    );
+    w(
+        r,
+        "plugins/a/.claude-plugin/plugin.json",
+        r#"{"name":"alpha"}"#,
+    );
+    skill(r, "plugins/a/skills/s", "s");
+    skill(r, "plugins/b/skills/s", "s");
+    let f = find(r, "repo");
+    assert!(f.cannot_add.is_empty(), "{:?}", f.cannot_add);
+    assert_eq!(keys(&f), vec!["plugin:plugins/a", "plugin:plugins/b"]);
+    assert_eq!(f.found[0].name, "alpha");
+    assert_eq!(f.found[0].folder, "plugins/a");
+    assert_eq!(f.found[1].name, "b-entry");
+}
+
+#[test]
+fn a_marketplace_entry_elsewhere_is_not_followed() {
+    let d = tempfile::tempdir().unwrap();
+    let r = d.path();
+    w(
+        r,
+        ".claude-plugin/marketplace.json",
+        &json!({"name":"m","plugins":[
+            {"name":"gh","source":{"source":"github","repo":"x/y"}},
+            {"name":"u","source":{"source":"url","url":"https://example.com/p.git"}},
+            {"name":"up","source":"../x"},
+            {"name":"abs","source":"/etc"},
+            {"name":"addr","source":"https://github.com/x/z"},
+            {"name":"missing","source":"./nope"},
+            {"name":"ok","source":"./ok"}
+        ]})
+        .to_string(),
+    );
+    skill(r, "ok/skills/s", "s");
+    let f = find(r, "repo");
+    assert_eq!(keys(&f), vec!["plugin:ok"]);
+    let why = |n: &str| {
+        f.cannot_add
+            .iter()
+            .find(|c| c.name == n)
+            .unwrap_or_else(|| panic!("no {n}: {:?}", f.cannot_add))
+            .why
+            .clone()
+    };
+    assert!(why("gh").contains("x/y"));
+    assert!(why("u").contains("https://example.com/p.git"));
+    assert!(why("up").contains("../x"));
+    assert!(why("abs").contains("/etc"));
+    assert!(why("addr").contains("https://github.com/x/z"));
+    assert!(why("missing").contains("./nope"));
+    assert_eq!(f.cannot_add.len(), 6);
+}
+
+#[test]
+fn a_marketplace_source_cannot_go_through_a_link() {
+    let d = tempfile::tempdir().unwrap();
+    let outer = d.path();
+    let r = outer.join("root");
+    w(
+        &r,
+        ".claude-plugin/marketplace.json",
+        r#"{"plugins":[{"name":"p","source":"a/../../other"}]}"#,
+    );
+    skill(outer, "other/skills/s", "s");
+    let f = find(&r, "repo");
+    assert!(f.found.is_empty());
+    assert_eq!(f.cannot_add.len(), 1);
+}
+
+#[test]
+fn servers_of_a_bare_mcp_json() {
+    let d = tempfile::tempdir().unwrap();
+    let r = d.path();
+    w(
+        r,
+        ".mcp.json",
+        r#"{"one":{"command":"node","args":["a.js","--x"]},"two":{"type":"http","url":"https://x.test/mcp"}}"#,
+    );
+    let f = find(r, "repo");
+    assert_eq!(
+        keys(&f),
+        vec!["server:.mcp.json#one", "server:.mcp.json#two"]
+    );
+    assert_eq!(f.found[0].kind, FoundKind::Server);
+    assert_eq!(f.found[0].summary, "node a.js --x");
+    assert_eq!(f.found[1].summary, "https://x.test/mcp");
+    assert_eq!(f.found[0].folder, "");
+    assert!(!f.found[0].registry_package);
+}
+
+#[test]
+fn a_plugins_mcp_json_is_not_listed_twice() {
+    let d = tempfile::tempdir().unwrap();
+    let r = d.path();
+    w(r, ".claude-plugin/plugin.json", r#"{"name":"p"}"#);
+    w(r, ".mcp.json", r#"{"mcpServers":{"s":{"command":"node"}}}"#);
+    let f = find(r, "repo");
+    assert_eq!(keys(&f), vec!["plugin:"]);
+    assert_eq!(f.found[0].summary, "1 MCP server");
+}
+
+fn server_json(r: &Path, text: serde_json::Value) {
+    w(r, "server.json", &text.to_string());
+}
+
+#[test]
+fn server_json_remote() {
+    let d = tempfile::tempdir().unwrap();
+    let r = d.path();
+    server_json(
+        r,
+        json!({"name":"io.github.acme/search","remotes":[{"type":"streamable-http","url":"https://s.test/mcp",
+            "headers":[{"name":"X-Api-Key","isSecret":true},{"name":"X-Fixed","value":"1"}]}]}),
+    );
+    let f = find(r, "repo");
+    assert_eq!(keys(&f), vec!["server:server.json#search"]);
+    assert_eq!(f.found[0].name, "search");
+    assert_eq!(f.found[0].summary, "https://s.test/mcp");
+    assert!(!f.found[0].registry_package);
+    let c = server_config(r, "server:server.json#search", Path::new("/copy")).unwrap();
+    match c {
+        McpServerConfig::Http { url, headers } => {
+            assert_eq!(url, "https://s.test/mcp");
+            assert_eq!(headers["X-Api-Key"], "${SEARCH_X_API_KEY}");
+            assert_eq!(headers["X-Fixed"], "1");
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn server_json_npm_and_pypi() {
+    let d = tempfile::tempdir().unwrap();
+    let r = d.path();
+    server_json(
+        r,
+        json!({"name":"io.github.acme/s","packages":[{"registryType":"npm","identifier":"@acme/s","version":"2.1.0",
+            "transport":{"type":"stdio"},"environmentVariables":[{"name":"TOKEN"},{"name":"MODE","value":"fast"}]}]}),
+    );
+    let f = find(r, "repo");
+    assert_eq!(f.found.len(), 1, "{:?}", f.cannot_add);
+    assert!(f.found[0].registry_package);
+    assert_eq!(f.found[0].summary, "npx -y @acme/s@2.1.0");
+    match server_config(r, "server:server.json#s", d.path()).unwrap() {
+        McpServerConfig::Stdio {
+            command,
+            args,
+            cwd,
+            env,
+        } => {
+            assert_eq!(command, "npx");
+            assert_eq!(args, vec!["-y", "@acme/s@2.1.0"]);
+            assert_eq!(cwd, None);
+            assert_eq!(env["TOKEN"], "${TOKEN}");
+            assert_eq!(env["MODE"], "fast");
+        }
+        other => panic!("{other:?}"),
+    }
+    // the older spelling
+    server_json(
+        r,
+        json!({"name":"acme/s","packages":[{"registry_type":"pypi","name":"acme-s","version":"0.3.1"}]}),
+    );
+    let f = find(r, "repo");
+    assert!(f.found[0].registry_package);
+    match server_config(r, "server:server.json#s", d.path()).unwrap() {
+        McpServerConfig::Stdio { command, args, .. } => {
+            assert_eq!(command, "uvx");
+            assert_eq!(args, vec!["acme-s==0.3.1"]);
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn server_json_without_a_version_or_of_another_kind() {
+    for (pkg, why) in [
+        (json!({"registryType":"npm","identifier":"x"}), "version"),
+        (
+            json!({"registryType":"oci","identifier":"x","version":"1"}),
+            "oci",
+        ),
+        (
+            json!({"registryType":"npm","identifier":"--evil","version":"1"}),
+            "--evil",
+        ),
+        (
+            json!({"registryType":"npm","identifier":"x","version":"1 && rm"}),
+            "version",
+        ),
+    ] {
+        let d = tempfile::tempdir().unwrap();
+        server_json(d.path(), json!({"name":"a/b","packages":[pkg]}));
+        let f = find(d.path(), "repo");
+        assert!(f.found.is_empty());
+        assert_eq!(f.cannot_add.len(), 1, "{why}");
+        assert!(f.cannot_add[0].why.contains(why), "{:?}", f.cannot_add);
+    }
+}
+
+#[test]
+fn a_plugin_over_50_mb_cannot_be_added() {
+    let d = tempfile::tempdir().unwrap();
+    let r = d.path();
+    skill(r, "skills/a", "a");
+    let big = std::fs::File::create(r.join("skills/a/big.bin")).unwrap();
+    big.set_len(PLUGIN_MAX + 1).unwrap();
+    let f = find(r, "repo");
+    assert!(f.found.is_empty());
+    assert_eq!(f.cannot_add.len(), 1);
+    assert_eq!(f.cannot_add[0].name, "repo");
+    assert!(f.cannot_add[0].why.contains("larger than 50 MB"));
+}
+
+#[test]
+fn nothing_found() {
+    let d = tempfile::tempdir().unwrap();
+    w(d.path(), "README.md", "hi");
+    let f = find(d.path(), "repo");
+    assert!(f.found.is_empty() && f.cannot_add.is_empty());
+}
+
+#[test]
+fn no_path_of_the_folder_is_in_what_is_found() {
+    let d = tempfile::tempdir().unwrap();
+    let r = d.path().join("holding-folder-name");
+    w(
+        &r,
+        ".mcp.json",
+        r#"{"mcpServers":{"s":{"command":"${CLAUDE_PLUGIN_ROOT}/x"}}}"#,
+    );
+    w(
+        &r,
+        "skills/a/SKILL.md",
+        "---\nname: a\ndescription: d\n---\n",
+    );
+    w(&r, "hooks/hooks.json", "{}");
+    let f = find(&r, "repo");
+    let text =
+        serde_json::to_string(&f.found).unwrap() + &serde_json::to_string(&f.cannot_add).unwrap();
+    assert!(!text.contains("holding-folder-name"), "{text}");
+    let slash = r.to_string_lossy().replace('\\', "/");
+    assert!(!text.contains(&slash) && !text.contains(&*r.to_string_lossy()));
+}
+
+#[test]
+fn hook_commands_from_hooks_json_and_the_manifest() {
+    let d = tempfile::tempdir().unwrap();
+    let r = d.path();
+    w(
+        r,
+        "hooks/hooks.json",
+        r#"{"hooks":{"PreToolUse":[{"matcher":"*","hooks":[{"type":"command","command":"a.sh"},{"type":"command","command":"b.sh"}]}]}}"#,
+    );
+    w(
+        r,
+        ".claude-plugin/plugin.json",
+        r#"{"name":"p","hooks":{"Stop":[{"hooks":[{"type":"command","command":"c.sh"}]}]}}"#,
+    );
+    let got = hook_commands(r);
+    assert_eq!(
+        got,
+        vec![
+            ("hooks/hooks.json".to_string(), "a.sh".to_string()),
+            ("hooks/hooks.json".to_string(), "b.sh".to_string()),
+            (".claude-plugin/plugin.json".to_string(), "c.sh".to_string()),
+        ]
+    );
+    let empty = tempfile::tempdir().unwrap();
+    assert!(hook_commands(empty.path()).is_empty());
+}
+
+#[test]
+fn server_config_points_into_the_copy() {
+    let d = tempfile::tempdir().unwrap();
+    let root = d.path().join("root");
+    let copy = d.path().join("copy");
+    w(&root, "s.js", "x");
+    w(&root, "server/index.js", "x");
+    w(
+        &root,
+        ".mcp.json",
+        &json!({"mcpServers":{
+            "a":{"command":"node","args":["${CLAUDE_PLUGIN_ROOT}/s.js"],"env":{"R":"${CLAUDE_PLUGIN_ROOT}/d"}},
+            "b":{"command":"node","args":["./s.js"]},
+            "c":{"command":"node","args":["server/index.js"]},
+            "d":{"command":"npx","args":["-y","x"]},
+            "e":{"command":"node","args":["../x"]},
+            "f":{"command":"node","args":["s.js"],"cwd":"sub"},
+            "g":{"command":"node","cwd":"../up"},
+            "h":{"command":"node","cwd":"/abs"},
+            "i":{"command":"node","cwd":"${CLAUDE_PLUGIN_ROOT}/sub"}
+        }})
+        .to_string(),
+    );
+    let copy_text = copy.to_string_lossy().into_owned();
+    let get = |n: &str| server_config(&root, &format!("server:.mcp.json#{n}"), &copy);
+    let stdio = |c: McpServerConfig| match c {
+        McpServerConfig::Stdio {
+            command,
+            args,
+            cwd,
+            env,
+        } => (command, args, cwd, env),
+        other => panic!("{other:?}"),
+    };
+    let (_, args, cwd, env) = stdio(get("a").unwrap());
+    assert_eq!(args[0], format!("{copy_text}/s.js"));
+    assert_eq!(cwd.as_deref(), Some(copy_text.as_str()));
+    assert_eq!(env["R"], format!("{copy_text}/d"));
+    let (_, args, cwd, _) = stdio(get("b").unwrap());
+    assert_eq!(args, vec!["./s.js"]);
+    assert_eq!(cwd.as_deref(), Some(copy_text.as_str()));
+    assert!(stdio(get("c").unwrap()).2.is_some());
+    assert_eq!(stdio(get("d").unwrap()).2, None);
+    assert_eq!(stdio(get("e").unwrap()).2, None);
+    assert_eq!(stdio(get("e").unwrap()).1, vec!["../x"]);
+    assert_eq!(
+        stdio(get("f").unwrap()).2.unwrap(),
+        copy.join("sub").to_string_lossy()
+    );
+    assert!(matches!(get("g"), Err(Error::Invalid(_))));
+    assert!(matches!(get("h"), Err(Error::Invalid(_))));
+    assert_eq!(
+        stdio(get("i").unwrap()).2.unwrap(),
+        format!("{copy_text}/sub")
+    );
+    assert!(matches!(get("zz"), Err(Error::NotFound(_))));
+    assert!(matches!(
+        server_config(&root, "server:nope.json#a", &copy),
+        Err(Error::NotFound(_))
+    ));
+    assert!(matches!(
+        server_config(&root, "plugin:", &copy),
+        Err(Error::NotFound(_) | Error::Invalid(_))
+    ));
+}
+
+#[test]
+fn a_bad_proposed_name_is_made_valid() {
+    let d = tempfile::tempdir().unwrap();
+    let r = d.path();
+    w(
+        r,
+        ".claude-plugin/plugin.json",
+        r#"{"name":"House Tools!"}"#,
+    );
+    skill(r, "skills/a", "a");
+    let f = find(r, "repo");
+    check_name(LibraryKind::Plugin, &f.found[0].name).unwrap();
+    assert_eq!(f.found[0].name, "House-Tools");
+
+    let d = tempfile::tempdir().unwrap();
+    w(
+        d.path(),
+        ".mcp.json",
+        r#"{"My Server!!":{"command":"x"},"___":{"command":"y"},"a__b":{"command":"z"}}"#,
+    );
+    let f = find(d.path(), "repo");
+    for x in &f.found {
+        check_name(LibraryKind::McpServer, &x.name).unwrap();
+    }
+    let names: Vec<_> = f.found.iter().map(|x| x.name.as_str()).collect();
+    assert_eq!(names, vec!["my-server", "server", "a_b"]);
+    let long = "x".repeat(100);
+    let d = tempfile::tempdir().unwrap();
+    w(
+        d.path(),
+        ".claude-plugin/plugin.json",
+        &json!({"name": long}).to_string(),
+    );
+    skill(d.path(), "skills/a", "a");
+    let f = find(d.path(), "repo");
+    check_name(LibraryKind::Plugin, &f.found[0].name).unwrap();
+}
