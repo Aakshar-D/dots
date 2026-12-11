@@ -9,7 +9,7 @@
 
 mod commands;
 mod servers;
-mod table;
+pub(crate) mod table;
 
 use std::borrow::Cow;
 use std::collections::BTreeMap;
@@ -61,7 +61,7 @@ const PROGRAM_EXTS: [&str; 6] = [".exe", ".dll", ".so", ".dylib", ".node", ".jar
 
 /// Regular files below `root`, as (relative path with `/`, full path), sorted by path. Links
 /// are never followed or listed.
-fn walk(root: &Path) -> Vec<(String, PathBuf)> {
+pub(crate) fn walk(root: &Path) -> Vec<(String, PathBuf)> {
     let mut out = Vec::new();
     let mut stack = vec![(root.to_path_buf(), String::new(), 0usize)];
     while let Some((dir, rel, depth)) = stack.pop() {
@@ -95,7 +95,7 @@ fn walk(root: &Path) -> Vec<(String, PathBuf)> {
 }
 
 /// The first 2 MiB of a file.
-fn read_head(path: &Path) -> Vec<u8> {
+pub(crate) fn read_head(path: &Path) -> Vec<u8> {
     let mut buf = Vec::new();
     if let Ok(file) = File::open(path) {
         let _ = file.take(TEXT_MAX).read_to_end(&mut buf);
@@ -103,7 +103,7 @@ fn read_head(path: &Path) -> Vec<u8> {
     buf
 }
 
-fn program_magic(bytes: &[u8]) -> Option<&'static str> {
+pub(crate) fn program_magic(bytes: &[u8]) -> Option<&'static str> {
     let starts = |m: &[u8]| bytes.starts_with(m);
     if starts(b"MZ") {
         Some("starts like a Windows program (MZ)")
@@ -145,7 +145,7 @@ pub(super) fn more(group: &str, rule: &str, path: &str, n: usize) -> Finding {
 
 /// The text of a file: UTF-16 (with a byte order mark) decoded as such, anything else as
 /// UTF-8 with invalid bytes replaced; a leading byte order mark is dropped.
-fn text_of(bytes: &[u8]) -> Cow<'_, str> {
+pub(crate) fn text_of(bytes: &[u8]) -> Cow<'_, str> {
     let utf16 = |rest: &[u8], unit: fn([u8; 2]) -> u16| {
         let units: Vec<u16> = rest.chunks_exact(2).map(|c| unit([c[0], c[1]])).collect();
         Cow::Owned(String::from_utf16_lossy(&units))
@@ -165,11 +165,11 @@ fn text_of(bytes: &[u8]) -> Cow<'_, str> {
     }
 }
 
-fn has_utf16_mark(bytes: &[u8]) -> bool {
+pub(crate) fn has_utf16_mark(bytes: &[u8]) -> bool {
     bytes.starts_with(&[0xFF, 0xFE]) || bytes.starts_with(&[0xFE, 0xFF])
 }
 
-fn has_shebang(bytes: &[u8]) -> bool {
+pub(crate) fn has_shebang(bytes: &[u8]) -> bool {
     bytes
         .strip_prefix(&[0xEF, 0xBB, 0xBF])
         .unwrap_or(bytes)
@@ -178,16 +178,11 @@ fn has_shebang(bytes: &[u8]) -> bool {
 
 // ---- check ----
 
-/// The report for the folder `root`, which holds the files of `commit`.
-pub fn check(root: &Path, commit: &str, unpacked: &Unpacked, findings: &Findings) -> Report {
-    let mut blocks = unpacked.blocks.clone();
-    if findings.found.is_empty() {
-        blocks.push(finding("block", "nothing", "", None, NOTHING));
-    }
-
+/// The hook and server commands of `findings` (and the hook commands in the frontmatter of the
+/// Markdown files in `files`), gathered with every bound applied.
+fn gather_commands(root: &Path, findings: &Findings, files: &[(String, PathBuf)]) -> Gather {
     let mut gather = Gather::default();
     servers::of_found(root, findings, &mut gather);
-    let files = walk(root);
 
     // Hook commands written in the frontmatter of Markdown files.
     for (rel, full) in files.iter().filter(|(r, _)| ends_with_any(r, &[".md"])) {
@@ -205,6 +200,29 @@ pub fn check(root: &Path, commit: &str, unpacked: &Unpacked, findings: &Findings
             gather.skipped("hooks", "hook", rel, left);
         }
     }
+    gather
+}
+
+/// The files that hook and server commands name, by lower-cased relative path or file name (see
+/// `named_files`).
+pub(crate) fn named_scripts(
+    root: &Path,
+    findings: &Findings,
+    files: &[(String, PathBuf)],
+) -> std::collections::HashSet<String> {
+    let (_, entries) = gather_commands(root, findings, files).finish();
+    named_files(files, &entries).into_keys().collect()
+}
+
+/// The report for the folder `root`, which holds the files of `commit`.
+pub fn check(root: &Path, commit: &str, unpacked: &Unpacked, findings: &Findings) -> Report {
+    let mut blocks = unpacked.blocks.clone();
+    if findings.found.is_empty() {
+        blocks.push(finding("block", "nothing", "", None, NOTHING));
+    }
+
+    let files = walk(root);
+    let gather = gather_commands(root, findings, &files);
     let (mut out, entries) = gather.finish();
 
     // The addresses in what was kept, and the files it names.

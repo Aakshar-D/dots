@@ -1,6 +1,7 @@
 pub mod found;
 pub mod github;
 pub mod link;
+pub mod review;
 pub mod rules;
 pub mod unpack;
 
@@ -11,6 +12,10 @@ pub use found::{
 };
 pub use github::{GitHub, Resolved};
 pub use link::{parse_link, LinkAt, RepoLink};
+pub use review::{
+    parse_note, parse_note_for, review, review_prompt, Note, ReviewNote, ReviewPrompt, Verdict,
+    REVIEW_MAX,
+};
 pub use rules::{check, report_hash, GROUPS};
 
 /// One thing the rule check found: a rule, the group it is shown under (`"block"` for a block),

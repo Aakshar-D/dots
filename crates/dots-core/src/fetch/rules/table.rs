@@ -11,7 +11,7 @@ use crate::fetch::is_hidden;
 
 pub(super) const PER_RULE_AND_FILE: usize = 20;
 const LONG_LINE: usize = 5000;
-pub(super) const SCRIPT_EXTS: [&str; 16] = [
+pub(crate) const SCRIPT_EXTS: [&str; 16] = [
     ".sh", ".bash", ".zsh", ".ps1", ".psm1", ".bat", ".cmd", ".py", ".js", ".mjs", ".cjs", ".ts",
     ".rb", ".pl", ".php", ".lua",
 ];
@@ -190,11 +190,11 @@ static URL: LazyLock<Regex> = LazyLock::new(|| rx(r#"(?i)@bhttps?://([^\s/?#"'<>
 static FRONT_KEY: LazyLock<Regex> =
     LazyLock::new(|| rx(r"^(?:allowed-tools|permissionMode|mcpServers|hooks)\s*:"));
 
-pub(super) fn file_name(path: &str) -> &str {
+pub(crate) fn file_name(path: &str) -> &str {
     path.rsplit('/').next().unwrap_or(path)
 }
 
-pub(super) fn ends_with_any(path: &str, exts: &[&str]) -> bool {
+pub(crate) fn ends_with_any(path: &str, exts: &[&str]) -> bool {
     let name = file_name(path).to_lowercase();
     exts.iter().any(|e| name.ends_with(e))
 }
