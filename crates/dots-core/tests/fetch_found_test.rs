@@ -453,3 +453,51 @@ fn a_bad_proposed_name_is_made_valid() {
     let f = find(d.path(), "repo");
     check_name(LibraryKind::Plugin, &f.found[0].name).unwrap();
 }
+
+/// `json` padded with spaces to exactly `len` bytes.
+fn padded(json: &str, len: usize) -> String {
+    format!("{json}{}", " ".repeat(len - json.len()))
+}
+
+#[test]
+fn a_plugin_with_an_oversized_mcp_json_cannot_be_added() {
+    const MIB: usize = 1024 * 1024;
+    let d = tempfile::tempdir().unwrap();
+    let r = d.path();
+    skill(r, "skills/a", "a");
+    w(r, ".mcp.json", &padded(r#"{"mcpServers":{}}"#, MIB + 1));
+    let f = find(r, "repo");
+    assert!(f.found.is_empty(), "{:?}", f.found);
+    assert_eq!(f.cannot_add.len(), 1, "{:?}", f.cannot_add);
+    assert!(f.cannot_add[0].why.contains(".mcp.json"));
+    assert!(f.cannot_add[0].why.contains("larger than 1 MB"));
+    // exactly 1 MiB passes
+    w(r, ".mcp.json", &padded(r#"{"mcpServers":{}}"#, MIB));
+    let f = find(r, "repo");
+    assert_eq!(keys(&f), vec!["plugin:"], "{:?}", f.cannot_add);
+}
+
+#[test]
+fn a_plugin_with_an_oversized_plugin_json_cannot_be_added() {
+    const MIB: usize = 1024 * 1024;
+    let d = tempfile::tempdir().unwrap();
+    let r = d.path();
+    skill(r, "skills/a", "a");
+    w(
+        r,
+        ".claude-plugin/plugin.json",
+        &padded(r#"{"name":"p"}"#, MIB + 1),
+    );
+    let f = find(r, "repo");
+    assert!(f.found.is_empty(), "{:?}", f.found);
+    assert_eq!(f.cannot_add.len(), 1, "{:?}", f.cannot_add);
+    assert!(f.cannot_add[0].why.contains("plugin.json"));
+    assert!(f.cannot_add[0].why.contains("larger than 1 MB"));
+    w(
+        r,
+        ".claude-plugin/plugin.json",
+        &padded(r#"{"name":"p"}"#, MIB),
+    );
+    let f = find(r, "repo");
+    assert_eq!(keys(&f), vec!["plugin:"], "{:?}", f.cannot_add);
+}

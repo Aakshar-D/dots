@@ -227,6 +227,24 @@ fn plugin_found(
     if folder_size(&dir) > PLUGIN_MAX {
         return Err(cannot(&name, "it is larger than 50 MB"));
     }
+    // `read_plugin` reads these two without a cap and follows links: check them first.
+    for (label, file) in [
+        (
+            "plugin.json",
+            dir.join(".claude-plugin").join("plugin.json"),
+        ),
+        (".mcp.json", dir.join(".mcp.json")),
+    ] {
+        let Ok(meta) = fs::symlink_metadata(&file) else {
+            continue;
+        };
+        if !meta.is_file() {
+            return Err(cannot(&name, format!("its {label} is not a plain file")));
+        }
+        if meta.len() > JSON_MAX {
+            return Err(cannot(&name, format!("its {label} is larger than 1 MB")));
+        }
+    }
     let info = plugin::read_plugin(&dir).map_err(|_| cannot(&name, "its folder cannot be read"))?;
     let counts: Vec<String> = [
         count(info.skills.len(), "skill", "skills"),
