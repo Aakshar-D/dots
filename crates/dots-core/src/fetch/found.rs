@@ -628,15 +628,20 @@ pub struct HookCommands {
     pub left_out: Vec<(String, usize)>,
 }
 
+/// `command` cut to `COMMAND_CLIP` bytes at a character boundary.
+fn clip(command: &str) -> &str {
+    let mut end = command.len().min(COMMAND_CLIP);
+    while !command.is_char_boundary(end) {
+        end -= 1;
+    }
+    &command[..end]
+}
+
 impl HookCommands {
     fn add(&mut self, file: &str, command: &str) {
         if self.commands.len() < HOOK_COMMANDS_MAX {
-            let mut end = command.len().min(COMMAND_CLIP);
-            while !command.is_char_boundary(end) {
-                end -= 1;
-            }
             self.commands
-                .push((file.to_string(), command[..end].to_string()));
+                .push((file.to_string(), clip(command).to_string()));
         } else if let Some(entry) = self.left_out.iter_mut().find(|(f, _)| f == file) {
             entry.1 += 1;
         } else {
@@ -644,8 +649,16 @@ impl HookCommands {
         }
     }
 
+    /// A note counts as one of the 200 commands and is cut like one; the same note for the
+    /// same file is added once.
     fn note(&mut self, file: &str, text: String) {
-        self.commands.push((file.to_string(), text));
+        let text = clip(&text);
+        if self.commands.len() < HOOK_COMMANDS_MAX
+            && self.commands.iter().any(|(f, c)| f == file && c == text)
+        {
+            return;
+        }
+        self.add(file, text);
     }
 }
 
@@ -670,8 +683,9 @@ fn collect_commands(value: &Value, file: &str, out: &mut HookCommands) {
 /// it: `hooks/hooks.json` and the manifest's `hooks`, which is an object or the path (or paths)
 /// of files inside the plugin. A file that cannot be read is listed with a note in place of a
 /// command. Each file is read once (a path repeated, in any case, is not read again), at most
-/// 16 files, one at a time; at most 200 commands are returned, each cut to 64 KiB, and the rest
-/// are counted in `left_out`.
+/// 16 files, one at a time; a path that is not there counts as one of the 16, and the entries
+/// after the 16th are only counted, in a note. At most 200 commands and notes are returned, each
+/// cut to 64 KiB, and the rest are counted in `left_out`.
 pub fn hook_commands(plugin: &Path) -> HookCommands {
     let mut out = HookCommands::default();
     let mut seen: HashSet<String> = HashSet::new();
@@ -693,8 +707,22 @@ pub fn hook_commands(plugin: &Path) -> HookCommands {
                 hook_file(plugin, p, manifest_rel, &mut seen, &mut read, &mut out)
             }
             Some(Value::Array(a)) => {
+                let mut not_looked_at = 0usize;
                 for p in a.iter().filter_map(Value::as_str) {
+                    if read >= HOOK_FILES_MAX {
+                        not_looked_at += 1;
+                        continue;
+                    }
                     hook_file(plugin, p, manifest_rel, &mut seen, &mut read, &mut out);
+                }
+                if not_looked_at > 0 {
+                    out.note(
+                        manifest_rel,
+                        format!(
+                            "(only the first {HOOK_FILES_MAX} hook files are read; \
+                             {not_looked_at} more entries were not looked at)"
+                        ),
+                    );
                 }
                 for inline in a.iter().filter(|v| v.is_object()) {
                     collect_commands(inline, manifest_rel, &mut out);
@@ -709,8 +737,10 @@ pub fn hook_commands(plugin: &Path) -> HookCommands {
     out
 }
 
-/// Reads the hook file `path` (when it stays inside the plugin, was not read before and the
-/// limit is not reached) and adds its commands; its parsed value is dropped on return.
+/// Reads the hook file `path` (when it stays inside the plugin and was not tried before) and
+/// adds its commands; its parsed value is dropped on return. Every path tried counts in `read`,
+/// whether or not it is there, except the default `hooks/hooks.json` when it is missing; the
+/// caller stops at `HOOK_FILES_MAX`.
 fn hook_file(
     plugin: &Path,
     path: &str,
@@ -735,22 +765,16 @@ fn hook_file(
     if !seen.insert(rel.to_lowercase()) {
         return;
     }
-    if *read >= HOOK_FILES_MAX {
-        if *read == HOOK_FILES_MAX {
-            *read += 1;
-            out.note(
-                manifest,
-                format!("(only the first {HOOK_FILES_MAX} hook files are read)"),
-            );
-        }
-        return;
-    }
     match read_capped(&plugin.join(&rel)) {
         Ok(Some(v)) => {
             *read += 1;
             collect_commands(&v, &rel, out);
         }
-        Ok(None) => {}
+        Ok(None) => {
+            if path != "hooks/hooks.json" {
+                *read += 1;
+            }
+        }
         Err(e) => {
             *read += 1;
             out.note(&rel, format!("(file not read: {e})"));

@@ -1469,3 +1469,18 @@ fn user_data_and_login_data_need_a_whole_word_next_to_the_quote_or_separator() {
         1
     );
 }
+
+#[test]
+fn a_browser_store_at_the_end_of_a_template_literal_is_found() {
+    for line in [
+        "const p = `${home}/AppData/Local/Google/Chrome/User Data`;",
+        "const p = `Login Data`;",
+        "const p = `${dir}\\\\login data`;",
+    ] {
+        assert_eq!(
+            count("p.txt", line.as_bytes(), "secrets", "secret_place"),
+            1,
+            "{line}"
+        );
+    }
+}

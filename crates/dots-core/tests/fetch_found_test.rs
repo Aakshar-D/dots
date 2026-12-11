@@ -565,3 +565,91 @@ fn a_hook_command_is_cut_to_64_kib() {
     );
     assert_eq!(hook_commands(r).commands[0].1.len(), 64 * 1024);
 }
+
+/// A manifest whose `hooks` array names `missing` paths that are not there, then `h/real.json`.
+fn missing_then_real(r: &Path, missing: usize) {
+    w(r, "h/real.json", r#"{"command":"real"}"#);
+    let mut paths: Vec<String> = (0..missing)
+        .map(|i| format!("\"h/missing{i}.json\""))
+        .collect();
+    paths.push("\"h/real.json\"".to_string());
+    w(
+        r,
+        ".claude-plugin/plugin.json",
+        &format!(r#"{{"name":"p","hooks":[{}]}}"#, paths.join(",")),
+    );
+}
+
+#[test]
+fn missing_hook_paths_count_toward_the_16_files() {
+    let d = tempfile::tempdir().unwrap();
+    let r = d.path();
+    missing_then_real(r, 5_000);
+    let start = std::time::Instant::now();
+    let got = hook_commands(r);
+    assert!(start.elapsed() < std::time::Duration::from_secs(5));
+    assert!(
+        !got.commands.iter().any(|(_, c)| c == "real"),
+        "{:?}",
+        got.commands
+    );
+    assert!(
+        got.commands
+            .iter()
+            .any(|(f, c)| f == ".claude-plugin/plugin.json"
+                && c.contains("only the first 16")
+                && c.contains("4985 more")),
+        "{:?}",
+        got.commands
+    );
+
+    let d = tempfile::tempdir().unwrap();
+    missing_then_real(d.path(), 15);
+    let got = hook_commands(d.path());
+    assert!(
+        got.commands
+            .iter()
+            .any(|(f, c)| f == "h/real.json" && c == "real"),
+        "{:?}",
+        got.commands
+    );
+    assert!(!got
+        .commands
+        .iter()
+        .any(|(_, c)| c.contains("only the first 16")));
+}
+
+#[test]
+fn notes_on_hook_paths_outside_the_plugin_are_once_each_clipped_and_within_200() {
+    let d = tempfile::tempdir().unwrap();
+    let r = d.path();
+    let mut paths = vec![format!("../{}", "\u{e9}".repeat(40_000))];
+    paths.extend((0..49).map(|_| "../same".to_string()));
+    paths.extend((0..250).map(|i| format!("../o{i}")));
+    assert_eq!(paths.len(), 300);
+    w(
+        r,
+        ".claude-plugin/plugin.json",
+        &json!({"name": "p", "hooks": paths}).to_string(),
+    );
+    let got = hook_commands(r);
+    assert!(got.commands.len() <= 200, "{}", got.commands.len());
+    let mut texts = std::collections::HashSet::new();
+    for (_, c) in &got.commands {
+        assert!(texts.insert(c.clone()), "{c} twice");
+        assert!(c.len() <= 64 * 1024, "{}", c.len());
+    }
+    assert!(got.commands[0].1.starts_with("(hooks file \"../\u{e9}"));
+    assert_eq!(
+        got.commands
+            .iter()
+            .filter(|(_, c)| c.contains("\"../same\""))
+            .count(),
+        1
+    );
+    // 252 distinct notes: 200 are kept and the rest are counted.
+    assert_eq!(
+        got.left_out,
+        vec![(".claude-plugin/plugin.json".to_string(), 52)]
+    );
+}
