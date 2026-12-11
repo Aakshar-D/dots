@@ -959,3 +959,171 @@ About {i}."
         Err(Error::NotFound(_))
     ));
 }
+
+// --- source rows (add from GitHub spec sections 10 and 11) ---
+
+fn source_row(item_id: &str, copy: &Path) -> dots_core::store::ItemSource {
+    dots_core::store::ItemSource {
+        item_id: item_id.into(),
+        source: "https://github.com/acme/house-tools".into(),
+        item_key: "plugin:tools".into(),
+        commit: "1a2b3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d".into(),
+        folder: String::new(),
+        ref_name: Some("main".into()),
+        copy_path: copy.to_string_lossy().into_owned(),
+        report: "{}".into(),
+        added_at: "2026-12-11T10:00:00.000Z".into(),
+    }
+}
+
+/// A context item on `path`, with a source row naming `copy`.
+async fn sourced(store: &Store, name: &str, path: &Path, copy: &Path) -> String {
+    let item = store
+        .add_library_item(
+            name,
+            &LibraryConfig::Context(ContextConfig {
+                path: path.to_string_lossy().into_owned(),
+                description: String::new(),
+                every_dot: false,
+            }),
+            None,
+        )
+        .await
+        .unwrap();
+    store
+        .put_library_source(&source_row(&item.id, copy))
+        .await
+        .unwrap();
+    item.id
+}
+
+#[tokio::test]
+async fn the_list_carries_an_items_source() {
+    let (dir, store) = temp_store().await;
+    let bus = new_bus();
+    let copy = dir.path().join("fetched").join("copy");
+    write(&copy.join("a.md"), "x");
+    let with = sourced(&store, "with", &copy, &copy).await;
+    let without = store
+        .add_library_item(
+            "without",
+            &LibraryConfig::McpServer(McpServerConfig::Stdio {
+                command: "none".into(),
+                args: Vec::new(),
+                cwd: None,
+                env: Default::default(),
+            }),
+            None,
+        )
+        .await
+        .unwrap();
+    let entries = service(&store, &bus).list().await.unwrap();
+    let find = |id: &str| entries.iter().find(|e| e.item.id == id).unwrap();
+    let source = find(&with).source.clone().unwrap();
+    assert_eq!(source.source, "https://github.com/acme/house-tools");
+    assert_eq!(source.commit, "1a2b3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d");
+    assert_eq!(source.folder, "");
+    assert_eq!(source.ref_name.as_deref(), Some("main"));
+    assert_eq!(find(&without.id).source, None);
+}
+
+#[tokio::test]
+async fn removing_the_last_item_of_a_copy_deletes_the_copy() {
+    let (dir, store) = temp_store().await;
+    let bus = new_bus();
+    let fetched = dir.path().join("fetched");
+    let copy = fetched.join("acme-tools-1a2b3c4d5e6f");
+    write(&copy.join("a.md"), "x");
+    let a = sourced(&store, "a", &copy, &copy).await;
+    let b = sourced(&store, "b", &copy, &copy).await;
+    let svc = service(&store, &bus).with_fetched_dir(fetched.clone());
+    svc.remove(&a, false).await.unwrap();
+    assert!(copy.join("a.md").exists(), "another item still reads it");
+    svc.remove(&b, false).await.unwrap();
+    assert!(!copy.exists());
+    assert!(fetched.is_dir(), "the fetched folder stays");
+}
+
+#[tokio::test]
+async fn a_copy_outside_the_fetched_folder_is_never_deleted() {
+    let (dir, store) = temp_store().await;
+    let bus = new_bus();
+    let fetched = dir.path().join("fetched");
+    std::fs::create_dir_all(&fetched).unwrap();
+    let elsewhere = dir.path().join("elsewhere");
+    write(&elsewhere.join("a.md"), "x");
+    let id = sourced(&store, "a", &elsewhere, &elsewhere).await;
+    // A path that leaves the fetched folder through `..`.
+    let dotted = fetched.join("..").join("elsewhere");
+    let id2 = sourced(&store, "b", &elsewhere, &dotted).await;
+    let svc = service(&store, &bus).with_fetched_dir(fetched);
+    svc.remove(&id, false).await.unwrap();
+    svc.remove(&id2, false).await.unwrap();
+    assert!(elsewhere.join("a.md").exists());
+}
+
+#[tokio::test]
+async fn the_fetched_folder_itself_is_never_deleted() {
+    let (dir, store) = temp_store().await;
+    let bus = new_bus();
+    let fetched = dir.path().join("fetched");
+    write(&fetched.join("keep").join("a.md"), "x");
+    let id = sourced(&store, "a", &fetched, &fetched).await;
+    service(&store, &bus)
+        .with_fetched_dir(fetched.clone())
+        .remove(&id, false)
+        .await
+        .unwrap();
+    assert!(fetched.join("keep").join("a.md").exists());
+}
+
+#[tokio::test]
+async fn without_a_fetched_folder_nothing_is_deleted() {
+    let (dir, store) = temp_store().await;
+    let bus = new_bus();
+    let copy = dir.path().join("fetched").join("copy");
+    write(&copy.join("a.md"), "x");
+    let id = sourced(&store, "a", &copy, &copy).await;
+    service(&store, &bus).remove(&id, false).await.unwrap();
+    assert!(copy.join("a.md").exists());
+    assert!(store.library_source(&id).await.unwrap().is_none());
+}
+
+#[cfg(windows)]
+fn make_dir_link(target: &Path, link: &Path) -> bool {
+    std::process::Command::new("cmd")
+        .args(["/C", "mklink", "/J"])
+        .arg(link)
+        .arg(target)
+        .output()
+        .is_ok_and(|o| o.status.success())
+}
+
+#[cfg(unix)]
+fn make_dir_link(target: &Path, link: &Path) -> bool {
+    std::os::unix::fs::symlink(target, link).is_ok()
+}
+
+#[tokio::test]
+async fn a_copy_reached_through_a_link_is_never_deleted() {
+    let (dir, store) = temp_store().await;
+    let bus = new_bus();
+    let fetched = dir.path().join("fetched");
+    std::fs::create_dir_all(&fetched).unwrap();
+    let target = dir.path().join("target");
+    write(&target.join("a.md"), "x");
+    let link = fetched.join("link");
+    if !make_dir_link(&target, &link) {
+        eprintln!("skipped the link case: this account may not create links");
+        return;
+    }
+    let id = sourced(&store, "a", &target, &link).await;
+    // A path that goes through the link to a folder below it.
+    write(&target.join("sub").join("b.md"), "x");
+    let id2 = sourced(&store, "b", &target, &link.join("sub")).await;
+    let svc = service(&store, &bus).with_fetched_dir(fetched);
+    svc.remove(&id, false).await.unwrap();
+    svc.remove(&id2, false).await.unwrap();
+    assert!(target.join("a.md").exists());
+    assert!(target.join("sub").join("b.md").exists());
+}

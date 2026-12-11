@@ -5553,6 +5553,7 @@
       "plugin": null,
       "problem": null,
       "skill": null,
+      "source": null,
       "updated_at": "2026-10-09T12:00:00.000Z",
       "used_by": [
         {
@@ -5688,6 +5689,7 @@
       "plugin": null,
       "problem": null,
       "skill": null,
+      "source": null,
       "updated_at": "2026-10-09T12:00:00.000Z",
       "used_by": [
         {
@@ -5716,6 +5718,7 @@
       "skill": {
         "description": "Fill and read PDF forms."
       },
+      "source": null,
       "updated_at": "2026-10-09T12:00:00.000Z",
       "used_by": []
     },
@@ -5758,6 +5761,12 @@
       },
       "problem": null,
       "skill": null,
+      "source": {
+        "commit": "1a2b3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d",
+        "folder": "tools",
+        "ref_name": "main",
+        "source": "https://github.com/acme/pdf-tools"
+      },
       "updated_at": "2026-10-09T12:00:00.000Z",
       "used_by": [
         {
@@ -5789,6 +5798,7 @@
       "plugin": null,
       "problem": null,
       "skill": null,
+      "source": null,
       "updated_at": "2026-10-09T12:00:00.000Z",
       "used_by": [
         {
@@ -5827,6 +5837,7 @@
       "plugin": null,
       "problem": null,
       "skill": null,
+      "source": null,
       "updated_at": "2026-10-09T12:00:00.000Z",
       "used_by": [
         {

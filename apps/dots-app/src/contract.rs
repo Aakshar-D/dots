@@ -33,8 +33,8 @@ use dots_core::library::{
     McpCatalog, McpServerConfig, PluginConfig, SkillConfig, Uses,
 };
 use dots_core::library_service::{
-    ContextDetail, ContextDocuments, EnvVariable, LibraryEntry, McpProbe, PluginDetail,
-    ScannedSkill, ScopedCatalog, SkillDetail,
+    ContextDetail, ContextDocuments, EntrySource, EnvVariable, LibraryEntry, McpProbe,
+    PluginDetail, ScannedSkill, ScopedCatalog, SkillDetail,
 };
 use dots_core::managed_policy::ManagedPolicy;
 use dots_core::mcp::McpTool;
@@ -270,6 +270,7 @@ fn library_entries() -> Vec<LibraryEntry> {
         context: None,
         problem: None,
         dots_folder: false,
+        source: None,
     };
     let github = library_item(
         "01J0SRV",
@@ -348,6 +349,13 @@ fn library_entries() -> Vec<LibraryEntry> {
                 servers: vec!["plugin-pdf-tools-render".into()],
                 has_hooks: true,
                 warnings: vec!["agents/broken.md: could not be read".into()],
+            }),
+            // Added from a repository: its source.
+            source: Some(EntrySource {
+                source: "https://github.com/acme/pdf-tools".into(),
+                commit: "1a2b3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d".into(),
+                folder: "tools".into(),
+                ref_name: Some("main".into()),
             }),
             ..bare(plugin, users.clone())
         },
