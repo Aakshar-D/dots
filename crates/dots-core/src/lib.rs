@@ -25,6 +25,7 @@ pub mod dot_admin;
 pub mod engine;
 pub mod error;
 pub mod events;
+pub mod fetch;
 pub mod followups;
 pub mod graph;
 pub mod inbox;
