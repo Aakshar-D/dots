@@ -15,7 +15,7 @@ pub(crate) const SCRIPT_EXTS: [&str; 16] = [
     ".sh", ".bash", ".zsh", ".ps1", ".psm1", ".bat", ".cmd", ".py", ".js", ".mjs", ".cjs", ".ts",
     ".rb", ".pl", ".php", ".lua",
 ];
-const CONFIG_EXTS: [&str; 4] = [".json", ".yml", ".yaml", ".toml"];
+pub(super) const CONFIG_EXTS: [&str; 4] = [".json", ".yml", ".yaml", ".toml"];
 
 // ---- the rule table ----
 

@@ -288,13 +288,15 @@ fn no_cli_failure_and_cancel_are_no_note() {
 
         let failing = fake(
             dir.path(),
-            json!([{"stderr": "Please run /login"}, {"exit": 1}]),
+            json!([{"stderr": "failed at C:/Users/secret/folder: Please run /login"}, {"exit": 1}]),
             5,
         );
         let note = review(&failing, "r2", "haiku", dir.path(), &report, &findings).await;
         assert_eq!(note.verdict, None);
-        let why = note.no_note.unwrap();
-        assert!(why.starts_with("The model could not answer"), "{why}");
+        assert_eq!(
+            note.no_note.as_deref(),
+            Some("Claude Code could not answer.")
+        );
 
         let slow = fake(dir.path(), json!([{"sleep_ms": 30000}]), 1);
         let note = review(&slow, "r3", "haiku", dir.path(), &report, &findings).await;
@@ -475,14 +477,121 @@ fn a_marker_path_cannot_forge_a_marker() {
 }
 
 #[test]
-fn a_path_that_is_escaped_cannot_hold_a_newline() {
-    // `<<<`/`>>>` names cannot be made on Windows; an escaped name can be tested anywhere only
-    // through the prompt of a normal file, so this checks the markers are all on their own lines.
+fn an_instruction_file_is_sent_whatever_bytes_it_holds() {
+    let dir = tempfile::tempdir().unwrap();
+    plugin(dir.path());
+    std::fs::write(
+        dir.path().join("skills/a/SKILL.md"),
+        b"---\nname: a\ndescription: d\n---\n\0 hidden instruction\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("commands/x.md"),
+        b"MZ---\nmore command text\n",
+    )
+    .unwrap();
+    let (report, findings) = run(dir.path());
+    let p = review_prompt(dir.path(), &report, &findings, TOKEN);
+    assert!(
+        p.sent.contains(&"skills/a/SKILL.md".to_string()),
+        "{:?}",
+        p.sent
+    );
+    assert!(
+        p.sent.contains(&"commands/x.md".to_string()),
+        "{:?}",
+        p.sent
+    );
+    assert!(p.prompt.contains("hidden instruction"));
+    assert!(p.prompt.contains("more command text"));
+    assert!(p.left_out.is_empty());
+}
+
+#[test]
+fn a_skills_reference_files_come_last() {
+    let dir = tempfile::tempdir().unwrap();
+    plugin(dir.path());
+    w(
+        dir.path(),
+        "skills/a/references/guide.md",
+        "reference words\n",
+    );
+    w(
+        dir.path(),
+        "skills/a/references/README.md",
+        "readme in a skill\n",
+    );
+    w(dir.path(), "docs/guide.md", "top-level docs words\n");
+    let (report, findings) = run(dir.path());
+    let p = review_prompt(dir.path(), &report, &findings, TOKEN);
+    let script = at(&p.prompt, &format!("<<<file {TOKEN} tools/misc.py>>>"));
+    let guide = at(
+        &p.prompt,
+        &format!("<<<file {TOKEN} skills/a/references/guide.md>>>"),
+    );
+    assert!(script < guide);
+    assert!(!p.prompt.contains("top-level docs words"));
+    assert!(!p.prompt.contains("readme in a skill"));
+}
+
+#[test]
+fn reference_files_that_do_not_fit_are_named() {
+    let dir = tempfile::tempdir().unwrap();
+    plugin(dir.path());
+    for i in 0..8 {
+        w(
+            dir.path(),
+            &format!("skills/a/references/r{i}.md"),
+            &"y".repeat(60_000),
+        );
+    }
+    let (report, findings) = run(dir.path());
+    let p = review_prompt(dir.path(), &report, &findings, TOKEN);
+    assert!(p.prompt.len() <= REVIEW_MAX);
+    assert!(p
+        .left_out
+        .iter()
+        .any(|n| n.starts_with("skills/a/references/r")));
+    assert!(p.sent.contains(&"tools/misc.py".to_string()));
+}
+
+#[test]
+fn a_big_file_is_cut_and_counts_the_file_bytes_left() {
+    let dir = tempfile::tempdir().unwrap();
+    plugin(dir.path());
+    w(dir.path(), "tools/big.py", &"z".repeat(100_000));
+    let (report, findings) = run(dir.path());
+    let p = review_prompt(dir.path(), &report, &findings, TOKEN);
+    assert!(
+        p.prompt.contains("\n[cut: 34464 more bytes]\n<<<end"),
+        "no cut note"
+    );
+}
+
+#[test]
+fn a_failure_shows_only_fixed_text() {
     let dir = tempfile::tempdir().unwrap();
     plugin(dir.path());
     let (report, findings) = run(dir.path());
-    let p = review_prompt(dir.path(), &report, &findings, TOKEN);
-    for line in p.prompt.lines().filter(|l| l.starts_with("<<<file ")) {
-        assert!(line.ends_with(">>>"), "{line}");
-    }
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let failing = fake(
+        dir.path(),
+        json!([{"stderr": "cannot start C:/Users/secret/claude.exe"}, {"exit": 1}]),
+        5,
+    );
+    let note = rt.block_on(review(
+        &failing,
+        "f1",
+        "haiku",
+        dir.path(),
+        &report,
+        &findings,
+    ));
+    assert_eq!(
+        note.no_note.as_deref(),
+        Some("Claude Code could not answer.")
+    );
 }

@@ -22,7 +22,7 @@ use sha2::{Digest, Sha256};
 
 use self::commands::{named_files, Gather, HostList};
 use self::table::{
-    ends_with_any, file_name, hosts_in, Hits, PER_RULE_AND_FILE, RULES, SCRIPT_EXTS,
+    ends_with_any, file_name, hosts_in, Hits, CONFIG_EXTS, PER_RULE_AND_FILE, RULES, SCRIPT_EXTS,
 };
 use crate::fetch::found::Findings;
 use crate::fetch::unpack::Unpacked;
@@ -266,8 +266,11 @@ pub fn check(root: &Path, commit: &str, unpacked: &Unpacked, findings: &Findings
             None if script => out.push(finding("scripts", "script", rel, None, "")),
             None => {}
         }
-        // A script is read as text even with a NUL or a program's first bytes in it.
+        // A script, a Markdown file and a config file are read as text even with a NUL or a
+        // program's first bytes in them: an assistant reads them as text too.
         let is_text = script
+            || ends_with_any(rel, &[".md"])
+            || ends_with_any(rel, &CONFIG_EXTS)
             || has_utf16_mark(&bytes)
             || (magic.is_none() && !bytes[..bytes.len().min(8192)].contains(&0));
         if is_text && fs::symlink_metadata(full).is_ok_and(|m| m.len() > TEXT_MAX) {
