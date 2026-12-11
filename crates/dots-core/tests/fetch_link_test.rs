@@ -115,24 +115,28 @@ fn refuses_sign_in_port_query_fragment() {
 
 #[test]
 fn refuses_bad_names() {
-    let name = "not a valid";
     for text in [
         "https://github.com/a..b/c",
         "https://github.com/-a/c",
         "https://github.com/a_b/c",
-        "https://github.com/a/.",
-        "https://github.com/a/..",
+        // After the `.git` strip these are the repository names `.` and `..`.
+        "https://github.com/a/..git",
+        "https://github.com/a/...git",
         "https://github.com/a/.git",
         "https://github.com/a/b%20c",
-        "https://github.com/a/%2e%2e",
-        "https://github.com/a/%2E",
         &format!("https://github.com/a/{}", "r".repeat(101)),
         &format!("https://github.com/{}/r", "o".repeat(40)),
     ] {
-        match parse_link(text) {
-            Err(Error::Invalid(_)) => {}
-            other => panic!("{text:?} ({name}) should be refused, got {other:?}"),
-        }
+        refused(text, "GitHub does not allow");
+    }
+    // The URL parser collapses dot segments first, so fewer than two segments remain.
+    for text in [
+        "https://github.com/a/.",
+        "https://github.com/a/..",
+        "https://github.com/a/%2e%2e",
+        "https://github.com/a/%2E",
+    ] {
+        refused(text, "not a repository, folder, file or commit link");
     }
     // Exact edges are fine.
     ok(&format!("https://github.com/a/{}", "r".repeat(100)));
