@@ -1286,3 +1286,186 @@ fn a_hook_names_a_file_whatever_the_case() {
         .iter()
         .any(|f| f.excerpt == "x.example"));
 }
+
+// ---- review fix round 3 ----
+
+fn hook_rows<'a>(report: &'a Report, path: &str) -> Vec<&'a Finding> {
+    of(report, "hooks")
+        .into_iter()
+        .filter(|f| f.path == path)
+        .collect()
+}
+
+#[test]
+fn a_hooks_path_repeated_in_the_manifest_is_read_once() {
+    let d = tempfile::tempdir().unwrap();
+    let r = d.path();
+    plugin(r);
+    let paths: Vec<String> = (0..5000).map(|_| "\"hooks/h.json\"".to_string()).collect();
+    w(
+        r,
+        ".claude-plugin/plugin.json",
+        &format!(r#"{{"name":"p","hooks":[{}]}}"#, paths.join(",")),
+    );
+    w(
+        r,
+        "hooks/h.json",
+        r#"{"hooks":{"Stop":[{"hooks":[{"command":"one"},{"command":"two"},{"command":"three"}]}]}}"#,
+    );
+    let start = std::time::Instant::now();
+    let report = run(r);
+    assert!(start.elapsed().as_secs() < 10);
+    let rows = hook_rows(&report, "hooks/h.json");
+    let text: Vec<&str> = rows.iter().map(|f| f.excerpt.as_str()).collect();
+    assert_eq!(text, vec!["one", "three", "two"]);
+}
+
+#[test]
+fn thousands_of_commands_in_one_hooks_file_give_20_rows_and_a_count() {
+    let d = tempfile::tempdir().unwrap();
+    let r = d.path();
+    plugin(r);
+    let commands: Vec<String> = (0..5000)
+        .map(|i| format!(r#"{{"type":"command","command":"echo {i}"}}"#))
+        .collect();
+    w(
+        r,
+        "hooks/hooks.json",
+        &format!(
+            r#"{{"hooks":{{"Stop":[{{"hooks":[{}]}}]}}}}"#,
+            commands.join(",")
+        ),
+    );
+    let report = run(r);
+    let rows = hook_rows(&report, "hooks/hooks.json");
+    assert_eq!(rows.len(), 21);
+    assert_eq!(rows[20].rule, "more");
+    assert_eq!(rows[20].excerpt, "and 4980 more");
+}
+
+#[test]
+fn a_server_line_and_a_frontmatter_command_are_scanned_for_hosts_only_up_to_64_kib() {
+    let d = tempfile::tempdir().unwrap();
+    let r = d.path();
+    plugin(r);
+    let long = "a".repeat(200 * 1024);
+    w(
+        r,
+        ".mcp.json",
+        &format!(
+            r#"{{"mcpServers":{{"s":{{"command":"node","args":["{long}","https://late.example.com/x"]}}}}}}"#
+        ),
+    );
+    let report = run(r);
+    let c = rule(&report, "server_commands", "command");
+    assert_eq!(c.len(), 1);
+    assert!(c[0].excerpt.chars().count() <= 200);
+    // A hook command in frontmatter is only read through the kept text (the file's own prose is
+    // not scanned for hosts), so its late host is not listed.
+    w(
+        r,
+        "agents/late.md",
+        &format!(
+            "---\nhooks:\n  - command: echo https://early.example.com {long} https://late2.example.com\n---\n"
+        ),
+    );
+    let report = run(r);
+    let hosts: Vec<&str> = of(&report, "hosts")
+        .iter()
+        .map(|f| f.excerpt.as_str())
+        .collect();
+    assert!(hosts.contains(&"early.example.com"));
+    assert!(!hosts.contains(&"late2.example.com"));
+}
+
+#[test]
+fn once_1_mib_of_commands_is_kept_nothing_more_is_and_the_person_is_told() {
+    let d = tempfile::tempdir().unwrap();
+    let r = d.path();
+    plugin(r);
+    for (file, mark) in [
+        ("agents/a.md", "https://first.example.com"),
+        ("agents/b.md", "https://last.example.com"),
+    ] {
+        let mut text = String::from("---\nhooks:\n");
+        for i in 0..20 {
+            let head = if i == 0 && file == "agents/a.md" || i == 19 && file == "agents/b.md" {
+                mark
+            } else {
+                "echo"
+            };
+            text.push_str(&format!("  - command: {head} {}\n", "a".repeat(60_000)));
+        }
+        text.push_str("---\n");
+        w(r, file, &text);
+    }
+    let report = run(r);
+    assert_eq!(rule(&report, "hooks", "partly_read").len(), 1);
+    let hosts: Vec<&str> = of(&report, "hosts")
+        .iter()
+        .map(|f| f.excerpt.as_str())
+        .collect();
+    assert_eq!(hosts, vec!["first.example.com"]);
+}
+
+#[test]
+fn case_variants_in_different_folders_are_each_named() {
+    let d = tempfile::tempdir().unwrap();
+    let r = d.path();
+    plugin(r);
+    hook(r, "node ${CLAUDE_PLUGIN_ROOT}/RUN.dat");
+    w(r, "x/Run.DAT", "one\n");
+    w(r, "y/run.dat", "two\n");
+    let report = run(r);
+    let s: Vec<(&str, &str)> = of(&report, "scripts")
+        .iter()
+        .map(|f| (f.path.as_str(), f.rule.as_str()))
+        .collect();
+    assert_eq!(
+        s,
+        vec![("x/Run.DAT", "script_run"), ("y/run.dat", "script_run")]
+    );
+}
+
+#[test]
+fn a_block_scalar_stops_at_the_sibling_keys_of_its_item() {
+    let d = tempfile::tempdir().unwrap();
+    let r = d.path();
+    plugin(r);
+    w(
+        r,
+        "agents/s.md",
+        "---\nhooks:\n  - command: |\n      echo a\n      echo b\n    timeout: 30\n  - command: second\n---\n",
+    );
+    let report = run(r);
+    assert_eq!(
+        hooks_of(&report, "agents/s.md"),
+        vec![(Some(3), "echo a echo b"), (Some(7), "second")]
+    );
+}
+
+#[test]
+fn user_data_and_login_data_need_a_whole_word_next_to_the_quote_or_separator() {
+    for line in [
+        r#"join(base, "login datastore")"#,
+        "superuser data/x",
+        "the user data's size",
+        r#""user database""#,
+        r#""User Data Protection""#,
+    ] {
+        assert_eq!(
+            count("p.txt", line.as_bytes(), "secrets", "secret_place"),
+            0,
+            "{line}"
+        );
+    }
+    assert_eq!(
+        count(
+            "p.txt",
+            br#"join(a, "chrome", "user data", "default")"#,
+            "secrets",
+            "secret_place"
+        ),
+        1
+    );
+}

@@ -4,7 +4,7 @@
 //! are never a panic, and no path from a file leaves the folder. Nothing in `Findings` holds
 //! the folder's own path or name, only names from the repository and paths relative to it.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -613,11 +613,47 @@ pub fn find(root: &Path, repo: &str) -> Findings {
 
 // ---- hooks ----
 
-fn collect_commands(value: &Value, file: &str, out: &mut Vec<(String, String)>) {
+/// The most hook files of one plugin that are read.
+const HOOK_FILES_MAX: usize = 16;
+/// The most commands `hook_commands` returns for one plugin.
+const HOOK_COMMANDS_MAX: usize = 200;
+/// A returned command is cut to this many bytes.
+pub const COMMAND_CLIP: usize = 64 * 1024;
+
+/// What `hook_commands` found: the commands (each with the file that holds it) and, per file, how
+/// many more there were than it returned.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct HookCommands {
+    pub commands: Vec<(String, String)>,
+    pub left_out: Vec<(String, usize)>,
+}
+
+impl HookCommands {
+    fn add(&mut self, file: &str, command: &str) {
+        if self.commands.len() < HOOK_COMMANDS_MAX {
+            let mut end = command.len().min(COMMAND_CLIP);
+            while !command.is_char_boundary(end) {
+                end -= 1;
+            }
+            self.commands
+                .push((file.to_string(), command[..end].to_string()));
+        } else if let Some(entry) = self.left_out.iter_mut().find(|(f, _)| f == file) {
+            entry.1 += 1;
+        } else {
+            self.left_out.push((file.to_string(), 1));
+        }
+    }
+
+    fn note(&mut self, file: &str, text: String) {
+        self.commands.push((file.to_string(), text));
+    }
+}
+
+fn collect_commands(value: &Value, file: &str, out: &mut HookCommands) {
     match value {
         Value::Object(o) => {
             if let Some(Value::String(c)) = o.get("command") {
-                out.push((file.to_string(), c.clone()));
+                out.add(file, c);
             }
             for (k, v) in o {
                 if k != "command" {
@@ -631,73 +667,93 @@ fn collect_commands(value: &Value, file: &str, out: &mut Vec<(String, String)>) 
 }
 
 /// The commands a plugin's hooks would run, each with the file (relative, with `/`) that holds
-/// it: `hooks/hooks.json` and the manifest's `hooks`, which is an object or the path of a file
-/// inside the plugin. A file that cannot be read is listed with a note in place of a command.
-pub fn hook_commands(plugin: &Path) -> Vec<(String, String)> {
-    let mut out = Vec::new();
-    let mut files: Vec<(String, Option<Value>)> = Vec::new();
-    paths_of(
-        &["hooks/hooks.json"],
+/// it: `hooks/hooks.json` and the manifest's `hooks`, which is an object or the path (or paths)
+/// of files inside the plugin. A file that cannot be read is listed with a note in place of a
+/// command. Each file is read once (a path repeated, in any case, is not read again), at most
+/// 16 files, one at a time; at most 200 commands are returned, each cut to 64 KiB, and the rest
+/// are counted in `left_out`.
+pub fn hook_commands(plugin: &Path) -> HookCommands {
+    let mut out = HookCommands::default();
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut read = 0usize;
+    let manifest_rel = ".claude-plugin/plugin.json";
+
+    hook_file(
         plugin,
         "hooks/hooks.json",
+        manifest_rel,
+        &mut seen,
+        &mut read,
         &mut out,
-        &mut files,
     );
 
-    let manifest_rel = ".claude-plugin/plugin.json".to_string();
-    match read_capped(&plugin.join(&manifest_rel)) {
+    match read_capped(&plugin.join(manifest_rel)) {
         Ok(Some(m)) => match m.get("hooks") {
             Some(Value::String(p)) => {
-                paths_of(&[p.as_str()], plugin, &manifest_rel, &mut out, &mut files)
+                hook_file(plugin, p, manifest_rel, &mut seen, &mut read, &mut out)
             }
             Some(Value::Array(a)) => {
-                let paths: Vec<&str> = a.iter().filter_map(Value::as_str).collect();
-                paths_of(&paths, plugin, &manifest_rel, &mut out, &mut files);
+                for p in a.iter().filter_map(Value::as_str) {
+                    hook_file(plugin, p, manifest_rel, &mut seen, &mut read, &mut out);
+                }
                 for inline in a.iter().filter(|v| v.is_object()) {
-                    files.push((manifest_rel.clone(), Some(inline.clone())));
+                    collect_commands(inline, manifest_rel, &mut out);
                 }
             }
-            Some(obj @ Value::Object(_)) => files.push((manifest_rel.clone(), Some(obj.clone()))),
+            Some(obj @ Value::Object(_)) => collect_commands(obj, manifest_rel, &mut out),
             _ => {}
         },
         Ok(None) => {}
-        Err(e) => out.push((manifest_rel.clone(), format!("(file not read: {e})"))),
+        Err(e) => out.note(manifest_rel, format!("(file not read: {e})")),
     }
-
-    let mut commands = Vec::new();
-    for (rel, value) in files {
-        if let Some(v) = value {
-            collect_commands(&v, &rel, &mut commands);
-        }
-    }
-    out.extend(commands);
     out
 }
 
-/// Hook files the manifest names by path: read when the path stays inside the plugin.
-fn paths_of(
-    paths: &[&str],
+/// Reads the hook file `path` (when it stays inside the plugin, was not read before and the
+/// limit is not reached) and adds its commands; its parsed value is dropped on return.
+fn hook_file(
     plugin: &Path,
+    path: &str,
     manifest: &str,
-    out: &mut Vec<(String, String)>,
-    files: &mut Vec<(String, Option<Value>)>,
+    seen: &mut HashSet<String>,
+    read: &mut usize,
+    out: &mut HookCommands,
 ) {
-    for p in paths {
-        let parts = match relative_parts(p) {
-            Ok(parts) if !parts.is_empty() => parts,
-            _ => {
-                out.push((
-                    manifest.to_string(),
-                    format!("(hooks file {p:?} is outside the plugin and not read)"),
-                ));
-                continue;
+    let parts = match relative_parts(path) {
+        Ok(parts) if !parts.is_empty() => parts,
+        _ => {
+            if path != "hooks/hooks.json" {
+                out.note(
+                    manifest,
+                    format!("(hooks file {path:?} is outside the plugin and not read)"),
+                );
             }
-        };
-        let rel = parts.join("/");
-        match read_capped(&plugin.join(&rel)) {
-            Ok(Some(v)) => files.push((rel, Some(v))),
-            Ok(None) => {}
-            Err(e) => out.push((rel, format!("(file not read: {e})"))),
+            return;
+        }
+    };
+    let rel = parts.join("/");
+    if !seen.insert(rel.to_lowercase()) {
+        return;
+    }
+    if *read >= HOOK_FILES_MAX {
+        if *read == HOOK_FILES_MAX {
+            *read += 1;
+            out.note(
+                manifest,
+                format!("(only the first {HOOK_FILES_MAX} hook files are read)"),
+            );
+        }
+        return;
+    }
+    match read_capped(&plugin.join(&rel)) {
+        Ok(Some(v)) => {
+            *read += 1;
+            collect_commands(&v, &rel, out);
+        }
+        Ok(None) => {}
+        Err(e) => {
+            *read += 1;
+            out.note(&rel, format!("(file not read: {e})"));
         }
     }
 }

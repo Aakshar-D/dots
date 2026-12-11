@@ -10,10 +10,10 @@ use std::sync::LazyLock;
 use regex::Regex;
 use serde_json::Value;
 
+use super::commands::{clip, Gather};
 use super::table::lines;
-use super::{clip, finding, COMMAND_SCAN, PLACEHOLDER};
-use crate::fetch::found::{hook_commands, server_config, Findings, FoundKind};
-use crate::fetch::Finding;
+use super::PLACEHOLDER;
+use crate::fetch::found::{hook_commands, server_config, Findings, FoundKind, COMMAND_CLIP};
 use crate::kit::plugin;
 use crate::library::McpServerConfig;
 
@@ -28,9 +28,6 @@ static REFERENCE: LazyLock<Regex> =
 static TOP_KEY: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r#"^["']?([A-Za-z_][A-Za-z0-9_-]*)["']?\s*:(.*)$"#).expect("a fixed pattern")
 });
-
-/// A command a hook or a server would run: where it is written and its text.
-pub(super) type Command = (String, String);
 
 fn join(folder: &str, rel: &str) -> String {
     if folder.is_empty() {
@@ -75,13 +72,7 @@ fn references<'a>(texts: impl IntoIterator<Item = &'a str>) -> BTreeSet<String> 
     names
 }
 
-fn server_findings(
-    config: &McpServerConfig,
-    path: &str,
-    out: &mut Vec<Finding>,
-    commands: &mut Vec<Command>,
-    hosts: &mut Vec<(String, String)>,
-) {
+fn server_findings(config: &McpServerConfig, path: &str, g: &mut Gather) {
     let group = "server_commands";
     let mut pairs: Vec<(&str, String)> = Vec::new();
     let names = match config {
@@ -95,8 +86,8 @@ fn server_findings(
                 .chain(args.iter().map(String::as_str))
                 .collect::<Vec<_>>()
                 .join(" ");
-            out.push(finding(group, "command", path, None, &line));
-            commands.push((path.to_string(), line));
+            g.row(group, "command", path, None, &line);
+            g.keep(path, &line, true);
             pairs.extend(env.iter().map(|(k, v)| ("env", format!("{k}={v}"))));
             references(
                 std::iter::once(command.as_str())
@@ -107,18 +98,18 @@ fn server_findings(
         }
         McpServerConfig::Http { url, headers } => {
             if let Some(host) = scheme_and_host(url) {
-                out.push(finding(group, "host", path, None, &host));
+                g.row(group, "host", path, None, &host);
             }
-            hosts.push((path.to_string(), url.clone()));
+            g.keep(path, url, false);
             pairs.extend(headers.iter().map(|(k, v)| ("header", format!("{k}: {v}"))));
             references(std::iter::once(url.as_str()).chain(headers.values().map(String::as_str)))
         }
     };
     for name in names {
-        out.push(finding(group, "variable", path, None, &name));
+        g.row(group, "variable", path, None, &name);
     }
     for (rule, text) in pairs {
-        out.push(finding(group, rule, path, None, &text));
+        g.row(group, rule, path, None, &text);
     }
 }
 
@@ -159,7 +150,7 @@ pub(super) fn frontmatter_hooks(text: &str, keep: usize) -> (Vec<(u32, String)>,
     let mut add = |n: u32, command: &str| {
         total += 1;
         if found.len() < keep {
-            found.push((n, clip(command, COMMAND_SCAN).to_string()));
+            found.push((n, clip(command, COMMAND_CLIP).to_string()));
         }
     };
     let mut in_hooks = false;
@@ -180,7 +171,10 @@ pub(super) fn frontmatter_hooks(text: &str, keep: usize) -> (Vec<(u32, String)>,
         }
         let indent = line.len() - line.trim_start().len();
         let t = line.trim();
-        let t = t.strip_prefix("- ").map(str::trim_start).unwrap_or(t);
+        let after_dash = t.strip_prefix("- ").map(str::trim_start).unwrap_or(t);
+        // The value's lines must be indented more than the key `command`, not than its dash.
+        let indent = indent + (t.len() - after_dash.len());
+        let t = after_dash;
         let Some(value) = t.strip_prefix("command:") else {
             continue;
         };
@@ -193,7 +187,7 @@ pub(super) fn frontmatter_hooks(text: &str, keep: usize) -> (Vec<(u32, String)>,
                 if !next.trim().is_empty() && next.len() - next.trim_start().len() <= indent {
                     break;
                 }
-                if joined.len() < COMMAND_SCAN && !next.trim().is_empty() {
+                if joined.len() < COMMAND_CLIP && !next.trim().is_empty() {
                     if !joined.is_empty() {
                         joined.push(' ');
                     }
@@ -211,15 +205,8 @@ pub(super) fn frontmatter_hooks(text: &str, keep: usize) -> (Vec<(u32, String)>,
     (found, total)
 }
 
-/// Hook and server findings of everything found. Commands (where written, text) and the texts
-/// whose addresses count for the host list are collected on the way.
-pub(super) fn of_found(
-    root: &Path,
-    findings: &Findings,
-    out: &mut Vec<Finding>,
-    commands: &mut Vec<Command>,
-    host_texts: &mut Vec<(String, String)>,
-) {
+/// Hook and server findings of everything found, made and kept through `g`.
+pub(super) fn of_found(root: &Path, findings: &Findings, g: &mut Gather) {
     for found in &findings.found {
         match found.kind {
             FoundKind::Plugin => {
@@ -228,11 +215,14 @@ pub(super) fn of_found(
                     .split('/')
                     .filter(|p| !p.is_empty())
                     .fold(root.to_path_buf(), |p, part| p.join(part));
-                for (file, command) in hook_commands(&folder) {
+                let hooks = hook_commands(&folder);
+                for (file, command) in hooks.commands {
                     let path = join(&found.folder, &file);
-                    out.push(finding("hooks", "hook", &path, None, &command));
-                    host_texts.push((path.clone(), command.clone()));
-                    commands.push((path, command));
+                    g.row("hooks", "hook", &path, None, &command);
+                    g.keep(&path, &command, true);
+                }
+                for (file, n) in hooks.left_out {
+                    g.skipped("hooks", "hook", &join(&found.folder, &file), n);
                 }
                 // The servers the Library would add: `.mcp.json` first, then the manifest's
                 // `mcpServers`; a name already listed is kept, as `read_plugin` does. The
@@ -253,7 +243,7 @@ pub(super) fn of_found(
                     for (name, entry) in servers {
                         if let Ok(config) = plugin::server_config(entry) {
                             if names.insert(name.clone()) {
-                                server_findings(&config, &path, out, commands, host_texts);
+                                server_findings(&config, &path, g);
                             }
                         }
                     }
@@ -268,7 +258,7 @@ pub(super) fn of_found(
                     .unwrap_or("");
                 // The placeholder stands where the clean copy's folder will be.
                 if let Ok(config) = server_config(root, &found.key, Path::new(PLACEHOLDER)) {
-                    server_findings(&config, file, out, commands, host_texts);
+                    server_findings(&config, file, g);
                 }
             }
         }

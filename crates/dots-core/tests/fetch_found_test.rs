@@ -338,8 +338,9 @@ fn hook_commands_from_hooks_json_and_the_manifest() {
         r#"{"name":"p","hooks":{"Stop":[{"hooks":[{"type":"command","command":"c.sh"}]}]}}"#,
     );
     let got = hook_commands(r);
+    assert!(got.left_out.is_empty());
     assert_eq!(
-        got,
+        got.commands,
         vec![
             ("hooks/hooks.json".to_string(), "a.sh".to_string()),
             ("hooks/hooks.json".to_string(), "b.sh".to_string()),
@@ -347,7 +348,7 @@ fn hook_commands_from_hooks_json_and_the_manifest() {
         ]
     );
     let empty = tempfile::tempdir().unwrap();
-    assert!(hook_commands(empty.path()).is_empty());
+    assert!(hook_commands(empty.path()).commands.is_empty());
 }
 
 #[test]
@@ -500,4 +501,67 @@ fn a_plugin_with_an_oversized_plugin_json_cannot_be_added() {
     );
     let f = find(r, "repo");
     assert_eq!(keys(&f), vec!["plugin:"], "{:?}", f.cannot_add);
+}
+
+#[test]
+fn hook_commands_reads_each_file_once_and_returns_at_most_200() {
+    let d = tempfile::tempdir().unwrap();
+    let r = d.path();
+    let many: Vec<String> = (0..300)
+        .map(|i| format!(r#"{{"command":"c{i}"}}"#))
+        .collect();
+    w(r, "hooks/hooks.json", &format!("[{}]", many.join(",")));
+    w(
+        r,
+        ".claude-plugin/plugin.json",
+        r#"{"name":"p","hooks":["hooks/hooks.json","./hooks/HOOKS.json","hooks\\hooks.json"]}"#,
+    );
+    let got = hook_commands(r);
+    assert_eq!(got.commands.len(), 200);
+    assert_eq!(got.left_out, vec![("hooks/hooks.json".to_string(), 100)]);
+    assert_eq!(got.commands[0].1, "c0");
+}
+
+#[test]
+fn hook_commands_reads_at_most_16_hook_files() {
+    let d = tempfile::tempdir().unwrap();
+    let r = d.path();
+    let mut paths = Vec::new();
+    for i in 0..20 {
+        w(
+            r,
+            &format!("h/f{i}.json"),
+            &format!(r#"{{"command":"f{i}"}}"#),
+        );
+        paths.push(format!("\"h/f{i}.json\""));
+    }
+    w(
+        r,
+        ".claude-plugin/plugin.json",
+        &format!(r#"{{"name":"p","hooks":[{}]}}"#, paths.join(",")),
+    );
+    let got = hook_commands(r);
+    let files: Vec<&str> = got
+        .commands
+        .iter()
+        .filter(|(_, c)| c.starts_with('f'))
+        .map(|(f, _)| f.as_str())
+        .collect();
+    assert_eq!(files.len(), 16);
+    assert!(got
+        .commands
+        .iter()
+        .any(|(_, c)| c.contains("only the first 16")));
+}
+
+#[test]
+fn a_hook_command_is_cut_to_64_kib() {
+    let d = tempfile::tempdir().unwrap();
+    let r = d.path();
+    w(
+        r,
+        "hooks/hooks.json",
+        &format!(r#"{{"command":"{}"}}"#, "x".repeat(200_000)),
+    );
+    assert_eq!(hook_commands(r).commands[0].1.len(), 64 * 1024);
 }

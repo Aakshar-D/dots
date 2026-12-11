@@ -7,20 +7,20 @@
 //! has no backtracking. A report holds only paths relative to the linked folder, and text with
 //! control and hidden characters shown as escapes.
 
+mod commands;
 mod servers;
 mod table;
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
-use aho_corasick::AhoCorasick;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
-use self::servers::Command;
+use self::commands::{named_files, Gather, HostList};
 use self::table::{
     ends_with_any, file_name, hosts_in, Hits, PER_RULE_AND_FILE, RULES, SCRIPT_EXTS,
 };
@@ -43,16 +43,11 @@ pub const GROUPS: [&str; 9] = [
 
 /// The most of one file the text rules read.
 const TEXT_MAX: u64 = 2 * 1024 * 1024;
-/// A command is searched for file names up to this many bytes.
-pub(super) const COMMAND_SCAN: usize = 64 * 1024;
-/// All the command text searched for file names and addresses, from every source.
-const COMMANDS_TOTAL: usize = 1024 * 1024;
-const PARTLY_COMMANDS: &str =
-    "only the first 1 MB of hook and server commands was checked for the scripts they run";
 const WARNINGS_MAX: usize = 500;
 /// A group keeps at least this many findings when the list is cut.
 const GROUP_KEEPS: usize = 20;
-const HOSTS_MAX: usize = 50;
+/// Rows of one rule per hook or server config file.
+pub(super) const PER_ROW_RULE: usize = 20;
 const PLACEHOLDER: &str = "${CLAUDE_PLUGIN_ROOT}";
 
 const NOTHING: &str = "Nothing to add was found in this folder. Sage looks for \
@@ -128,17 +123,23 @@ fn program_magic(bytes: &[u8]) -> Option<&'static str> {
     }
 }
 
-fn finding(group: &str, rule: &str, path: &str, line: Option<u32>, excerpt: &str) -> Finding {
+pub(super) fn finding(
+    group: &str,
+    rule: &str,
+    path: &str,
+    line: Option<u32>,
+    excerpt: &str,
+) -> Finding {
     Finding {
         rule: rule.to_string(),
         group: group.to_string(),
         path: path.to_string(),
         line,
-        excerpt: excerpt.to_string(),
+        excerpt: crate::fetch::excerpt(excerpt),
     }
 }
 
-fn more(group: &str, rule: &str, path: &str, n: usize) -> Finding {
+pub(super) fn more(group: &str, rule: &str, path: &str, n: usize) -> Finding {
     finding(group, rule, path, None, &format!("and {n} more"))
 }
 
@@ -175,71 +176,6 @@ fn has_shebang(bytes: &[u8]) -> bool {
         .starts_with(b"#!")
 }
 
-/// `text` cut to at most `max` bytes at a character boundary.
-pub(super) fn clip(text: &str, max: usize) -> &str {
-    let mut end = max.min(text.len());
-    while !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    &text[..end]
-}
-
-fn is_name_byte(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.')
-}
-
-/// Keeps the first entries of `list` whose text adds up to 1 MiB (the last one cut to fit).
-/// True when something was cut.
-fn within_total(list: &mut Vec<(String, String)>) -> bool {
-    let mut used = 0;
-    for i in 0..list.len() {
-        let room = COMMANDS_TOTAL - used;
-        let len = list[i].1.len().min(COMMAND_SCAN);
-        if len > room {
-            let end = clip(&list[i].1, room).len();
-            list[i].1.truncate(end);
-            list.truncate(i + 1);
-            return true;
-        }
-        used += len;
-    }
-    false
-}
-
-/// The files (by relative path or file name) that a command names, each with the index of the
-/// first command that names it. One search over each command, whatever the number of files.
-fn named_files(files: &[(String, PathBuf)], commands: &[Command]) -> HashMap<String, usize> {
-    let mut named = HashMap::new();
-    let patterns: Vec<&str> = files
-        .iter()
-        .flat_map(|(rel, _)| [rel.as_str(), file_name(rel)])
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .collect();
-    // Overlapping, so a name inside a longer path ("s1.sh" in "scripts/s1.sh") is still found;
-    // the 1 MiB bound on commands keeps its cost in check.
-    let Ok(search) = AhoCorasick::builder()
-        .ascii_case_insensitive(true)
-        .build(&patterns)
-    else {
-        return named;
-    };
-    for (index, (_, text)) in commands.iter().enumerate() {
-        let text = clip(text, COMMAND_SCAN);
-        let bytes = text.as_bytes();
-        for found in search.find_overlapping_iter(text) {
-            let before = found.start() > 0 && is_name_byte(bytes[found.start() - 1]);
-            let after = found.end() < bytes.len() && is_name_byte(bytes[found.end()]);
-            if !before && !after {
-                named
-                    .entry(patterns[found.pattern().as_usize()].to_string())
-                    .or_insert(index);
-            }
-        }
-    }
-    named
-}
-
 // ---- check ----
 
 /// The report for the folder `root`, which holds the files of `commit`.
@@ -249,25 +185,8 @@ pub fn check(root: &Path, commit: &str, unpacked: &Unpacked, findings: &Findings
         blocks.push(finding("block", "nothing", "", None, NOTHING));
     }
 
-    let mut out: Vec<Finding> = Vec::new();
-    let mut commands: Vec<Command> = Vec::new();
-    // Text whose addresses count for the host list: (file it is written in, text).
-    let mut host_texts: Vec<(String, String)> = Vec::new();
-
-    servers::of_found(root, findings, &mut out, &mut commands, &mut host_texts);
-
-    let mut host_map: BTreeMap<String, (String, Option<u32>)> = BTreeMap::new();
-    let mut note_host = |host: String, path: &str, line: Option<u32>| {
-        let new = (path.to_string(), line);
-        host_map
-            .entry(host)
-            .and_modify(|old| {
-                if new < *old {
-                    *old = new.clone();
-                }
-            })
-            .or_insert(new);
-    };
+    let mut gather = Gather::default();
+    servers::of_found(root, findings, &mut gather);
     let files = walk(root);
 
     // Hook commands written in the frontmatter of Markdown files.
@@ -277,27 +196,23 @@ pub fn check(root: &Path, commit: &str, unpacked: &Unpacked, findings: &Findings
             || bytes.starts_with(b"---")
             || has_utf16_mark(&bytes)
         {
-            let (kept, total) = servers::frontmatter_hooks(&text_of(&bytes), PER_RULE_AND_FILE);
+            let (kept, total) = servers::frontmatter_hooks(&text_of(&bytes), PER_ROW_RULE);
+            let left = total - kept.len();
             for (line, command) in kept {
-                out.push(finding("hooks", "hook", rel, Some(line), &command));
-                host_texts.push((rel.clone(), command.clone()));
-                commands.push((rel.clone(), command));
+                gather.row("hooks", "hook", rel, Some(line), &command);
+                gather.keep(rel, &command, true);
             }
-            if total > PER_RULE_AND_FILE {
-                out.push(more("hooks", "more", rel, total - PER_RULE_AND_FILE));
-            }
+            gather.skipped("hooks", "hook", rel, left);
         }
     }
-    // What is searched is bounded in total, in the order it was gathered.
-    let cut_commands = within_total(&mut commands);
-    let cut_hosts = within_total(&mut host_texts);
-    if cut_commands || cut_hosts {
-        out.push(finding("hooks", "partly_read", "", None, PARTLY_COMMANDS));
+    let (mut out, entries) = gather.finish();
+
+    // The addresses in what was kept, and the files it names.
+    let mut hosts = HostList::default();
+    for entry in &entries {
+        hosts_in(&entry.text, |h| hosts.note(h, &entry.path, None));
     }
-    for (path, text) in &host_texts {
-        hosts_in(text, |h| note_host(h, path, None));
-    }
-    let named = named_files(&files, &commands);
+    let named = named_files(&files, &entries);
 
     for (rel, full) in &files {
         let bytes = read_head(full);
@@ -314,10 +229,13 @@ pub fn check(root: &Path, commit: &str, unpacked: &Unpacked, findings: &Findings
             ));
         }
         // A file is a script by its name, a `#!` line, or because a command names it.
-        let named_by = [named.get(rel), named.get(file_name(rel))]
-            .into_iter()
-            .flatten()
-            .min();
+        let named_by = [
+            named.get(&rel.to_ascii_lowercase()),
+            named.get(&file_name(rel).to_ascii_lowercase()),
+        ]
+        .into_iter()
+        .flatten()
+        .min();
         let script = ends_with_any(rel, &SCRIPT_EXTS) || has_shebang(&bytes) || named_by.is_some();
         match named_by {
             Some(index) => out.push(finding(
@@ -325,7 +243,7 @@ pub fn check(root: &Path, commit: &str, unpacked: &Unpacked, findings: &Findings
                 "script_run",
                 rel,
                 None,
-                &commands[*index].1.chars().take(200).collect::<String>(),
+                &entries[*index].text,
             )),
             None if script => out.push(finding("scripts", "script", rel, None, "")),
             None => {}
@@ -356,7 +274,7 @@ pub fn check(root: &Path, commit: &str, unpacked: &Unpacked, findings: &Findings
             (rule.find)(rel, &text, &mut hits);
             if rule.group == "hosts" {
                 for (line, host) in hits.keep {
-                    note_host(host, rel, line);
+                    hosts.note(host, rel, line);
                 }
                 continue;
             }
@@ -369,12 +287,12 @@ pub fn check(root: &Path, commit: &str, unpacked: &Unpacked, findings: &Findings
         }
     }
 
-    let total_hosts = host_map.len();
-    for (host, (path, line)) in host_map.into_iter().take(HOSTS_MAX) {
+    let (listed, left_out) = hosts.into_sorted();
+    for (host, (path, line)) in listed {
         out.push(finding("hosts", "host", &path, line, &host));
     }
-    if total_hosts > HOSTS_MAX {
-        out.push(more("hosts", "more_hosts", "", total_hosts - HOSTS_MAX));
+    if left_out > 0 {
+        out.push(more("hosts", "more_hosts", "", left_out));
     }
 
     let root_text = root.to_string_lossy().into_owned();
