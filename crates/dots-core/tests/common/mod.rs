@@ -5,6 +5,7 @@ pub mod clock;
 pub mod edge_pipe;
 pub mod fake_browser;
 pub mod fake_files;
+pub mod fake_github;
 pub mod fake_infisical;
 pub mod fake_mail;
 pub mod fake_mcp;
