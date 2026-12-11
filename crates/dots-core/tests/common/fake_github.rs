@@ -415,6 +415,9 @@ pub enum Entry<'a> {
     Symlink(&'a str, &'a str),
     Hardlink(&'a str, &'a str),
     Fifo(&'a str),
+    /// A regular file whose path is written exactly as given: no `repo-<commit>/` before it, so
+    /// `..` and absolute paths are kept.
+    Raw(&'a str, &'a [u8]),
 }
 
 /// Appends one entry whose header is written by hand, so a path no tool would write (`..`, an
@@ -457,23 +460,32 @@ fn append_raw(
 /// A `.tar.gz` as codeload serves it: a pax global header `comment=<commit>` first, then
 /// `repo-<commit>/` and `repo-<commit>/<path>` for each entry.
 pub fn tar_gz(commit: &str, entries: &[Entry]) -> Vec<u8> {
+    tar_gz_commented(Some(commit), commit, entries)
+}
+
+/// As `tar_gz`, but the pax comment is `comment` (none: no pax header at all) while the entries
+/// are still under `repo-<root_commit>/`.
+pub fn tar_gz_commented(comment: Option<&str>, root_commit: &str, entries: &[Entry]) -> Vec<u8> {
+    let commit = root_commit;
     let mut builder = tar::Builder::new(Vec::new());
-    // The pax record is `<length> comment=<commit>\n`, the length counting itself.
-    let body = format!(" comment={commit}\n");
-    let mut length = body.len() + 1;
-    while format!("{length}{body}").len() != length {
-        length += 1;
+    if let Some(comment) = comment {
+        // The pax record is `<length> comment=<commit>\n`, the length counting itself.
+        let body = format!(" comment={comment}\n");
+        let mut length = body.len() + 1;
+        while format!("{length}{body}").len() != length {
+            length += 1;
+        }
+        let record = format!("{length}{body}");
+        let mut header = tar::Header::new_gnu();
+        header.set_entry_type(tar::EntryType::XGlobalHeader);
+        header.set_size(record.len() as u64);
+        {
+            let name = b"pax_global_header";
+            header.as_gnu_mut().unwrap().name[..name.len()].copy_from_slice(name);
+        }
+        header.set_cksum();
+        builder.append(&header, record.as_bytes()).unwrap();
     }
-    let record = format!("{length}{body}");
-    let mut header = tar::Header::new_gnu();
-    header.set_entry_type(tar::EntryType::XGlobalHeader);
-    header.set_size(record.len() as u64);
-    {
-        let name = b"pax_global_header";
-        header.as_gnu_mut().unwrap().name[..name.len()].copy_from_slice(name);
-    }
-    header.set_cksum();
-    builder.append(&header, record.as_bytes()).unwrap();
 
     let root = format!("repo-{commit}");
     append_raw(
@@ -520,10 +532,18 @@ pub fn tar_gz(commit: &str, entries: &[Entry]) -> Vec<u8> {
                 None,
                 &[],
             ),
+            Entry::Raw(path, bytes) => {
+                append_raw(&mut builder, path, tar::EntryType::Regular, None, bytes)
+            }
         }
     }
     let tar_bytes = builder.into_inner().unwrap();
     let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
     gz.write_all(&tar_bytes).unwrap();
     gz.finish().unwrap()
+}
+
+/// A `.tar.gz` of `commit` with no entries but the root directory.
+pub fn tar_gz_empty(commit: &str) -> Vec<u8> {
+    tar_gz(commit, &[])
 }

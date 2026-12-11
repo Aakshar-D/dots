@@ -468,7 +468,7 @@ fn not_found() -> Error {
 
 /// `1 MB` units as the limit is spoken of: whole mebibytes when the cap is a whole number of
 /// them, else decimal megabytes.
-fn megabytes(cap: u64) -> String {
+pub(crate) fn megabytes(cap: u64) -> String {
     if cap.is_multiple_of(1024 * 1024) {
         format!("{} MB", cap / (1024 * 1024))
     } else {
