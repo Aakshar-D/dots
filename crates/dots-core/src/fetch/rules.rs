@@ -553,14 +553,28 @@ pub fn check(root: &Path, commit: &str, unpacked: &Unpacked, findings: &Findings
                     host_texts.push((path.clone(), command.clone()));
                     commands.push((path, command));
                 }
-                let mcp = join(&found.folder, ".mcp.json");
-                if let Some(value) = read_json(&folder.join(".mcp.json")) {
-                    if let Some(servers) = plugin::servers_object(&value) {
-                        for entry in servers.values() {
-                            if let Ok(config) = plugin::server_config(entry) {
+                // The servers the Library would add: `.mcp.json` first, then the manifest's
+                // `mcpServers`; a name already listed is kept, as `read_plugin` does. The
+                // placeholder stays as written, so no folder path is shown.
+                let mut names: HashSet<String> = HashSet::new();
+                let manifest = read_json(&folder.join(".claude-plugin").join("plugin.json"))
+                    .and_then(|m| m.get("mcpServers").cloned())
+                    .filter(Value::is_object);
+                let sources = [
+                    (".mcp.json", read_json(&folder.join(".mcp.json"))),
+                    (".claude-plugin/plugin.json", manifest),
+                ];
+                for (file, value) in sources {
+                    let path = join(&found.folder, file);
+                    let Some(servers) = value.as_ref().and_then(plugin::servers_object) else {
+                        continue;
+                    };
+                    for (name, entry) in servers {
+                        if let Ok(config) = plugin::server_config(entry) {
+                            if names.insert(name.clone()) {
                                 server_findings(
                                     &config,
-                                    &mcp,
+                                    &path,
                                     &mut out,
                                     &mut commands,
                                     &mut host_texts,

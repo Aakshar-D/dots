@@ -681,3 +681,63 @@ fn odd_files_do_not_stop_the_check() {
     // Only the first 2 MiB of a file are checked.
     assert!(rule(&report, "hidden_text", "eval_decode").is_empty());
 }
+
+#[test]
+fn servers_a_plugin_names_in_its_manifest_are_listed_with_their_own_path() {
+    let d = tempfile::tempdir().unwrap();
+    let r = d.path();
+    w(
+        r,
+        ".claude-plugin/plugin.json",
+        r#"{"name":"p","mcpServers":{
+            "m":{"command":"node","args":["${CLAUDE_PLUGIN_ROOT}/s.js"],"env":{"KEY":"v"}},
+            "h":{"url":"https://Inline.Example.com/mcp","headers":{"X-Token":"t"}}}}"#,
+    );
+    w(
+        r,
+        ".mcp.json",
+        r#"{"mcpServers":{"f":{"command":"python","args":["f.py"]}}}"#,
+    );
+    w(
+        r,
+        "skills/a/SKILL.md",
+        "---\nname: a\ndescription: d\n---\nx\n",
+    );
+    let report = run(r);
+    let sc = of(&report, "server_commands");
+    let get = |rl: &str| -> Vec<(String, String)> {
+        sc.iter()
+            .filter(|f| f.rule == rl)
+            .map(|f| (f.path.clone(), f.excerpt.clone()))
+            .collect()
+    };
+    assert_eq!(
+        get("command"),
+        vec![
+            (
+                ".claude-plugin/plugin.json".to_string(),
+                "node ${CLAUDE_PLUGIN_ROOT}/s.js".to_string()
+            ),
+            (".mcp.json".to_string(), "python f.py".to_string()),
+        ]
+    );
+    assert_eq!(
+        get("variable"),
+        vec![
+            (".claude-plugin/plugin.json".to_string(), "KEY".to_string()),
+            (
+                ".claude-plugin/plugin.json".to_string(),
+                "X-Token".to_string()
+            ),
+        ]
+    );
+    assert_eq!(
+        get("host"),
+        vec![(
+            ".claude-plugin/plugin.json".to_string(),
+            "https://inline.example.com".to_string()
+        )]
+    );
+    let json = serde_json::to_string(&report).unwrap();
+    assert!(!json.contains(&r.to_string_lossy().replace('\\', "\\\\")));
+}
