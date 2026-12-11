@@ -11,7 +11,7 @@ use regex::Regex;
 use serde_json::Value;
 
 use super::table::lines;
-use super::{finding, PLACEHOLDER};
+use super::{clip, finding, COMMAND_SCAN, PLACEHOLDER};
 use crate::fetch::found::{hook_commands, server_config, Findings, FoundKind};
 use crate::fetch::Finding;
 use crate::kit::plugin;
@@ -25,8 +25,9 @@ const JSON_MAX: u64 = 1024 * 1024;
 static REFERENCE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\$\{([A-Za-z_][A-Za-z0-9_]*)").expect("a fixed pattern"));
 /// A line that starts a top-level key of a frontmatter.
-static TOP_KEY: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^[A-Za-z_][A-Za-z0-9_-]*\s*:").expect("a fixed pattern"));
+static TOP_KEY: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"^["']?([A-Za-z_][A-Za-z0-9_-]*)["']?\s*:(.*)$"#).expect("a fixed pattern")
+});
 
 /// A command a hook or a server would run: where it is written and its text.
 pub(super) type Command = (String, String);
@@ -121,41 +122,93 @@ fn server_findings(
     }
 }
 
+/// The key of a top-level frontmatter line (quotes dropped) and the text after its colon.
+fn top_key(line: &str) -> Option<(&str, &str)> {
+    let caps = TOP_KEY.captures(line)?;
+    Some((caps.get(1)?.as_str(), caps.get(2)?.as_str()))
+}
+
+fn unquote(value: &str) -> &str {
+    [('"', '"'), ('\'', '\'')]
+        .iter()
+        .find_map(|(a, b)| value.strip_prefix(*a).and_then(|v| v.strip_suffix(*b)))
+        .unwrap_or(value)
+}
+
 /// The commands in the `hooks:` block of the frontmatter of a Markdown file, with their line
-/// numbers: inside the block (the lines under a top-level `hooks:` key), any line that starts
-/// with `command:` or `- command:`. A frontmatter that is never closed gives none.
-pub(super) fn frontmatter_hooks(text: &str) -> Vec<(u32, String)> {
+/// numbers, and how many there are in all (only the first `keep` are returned, each cut to
+/// 64 KiB). In the block (the lines under a top-level `hooks:` key, quoted or not), a line that
+/// starts with `command:` or `- command:` gives its value; for `|`, `>` (with any indicators)
+/// or no value, the more indented lines that follow are joined with spaces. Text on the
+/// `hooks:` line itself (flow style) is one command. A frontmatter never closed gives none.
+pub(super) fn frontmatter_hooks(text: &str, keep: usize) -> (Vec<(u32, String)>, usize) {
     let mut all = lines(text);
     if all.next().is_none_or(|(_, l)| l.trim_end() != "---") {
-        return Vec::new();
+        return (Vec::new(), 0);
+    }
+    let body: Vec<(u32, &str)> = all.take_while(|(_, l)| l.trim_end() != "---").collect();
+    // Never closed: the iterator ran out before the closing line.
+    let closed = lines(text)
+        .nth(body.len() + 1)
+        .is_some_and(|(_, l)| l.trim_end() == "---");
+    if !closed {
+        return (Vec::new(), 0);
     }
     let mut found = Vec::new();
-    let mut in_hooks = false;
-    for (n, line) in all {
-        if line.trim_end() == "---" {
-            return found;
+    let mut total = 0;
+    let mut add = |n: u32, command: &str| {
+        total += 1;
+        if found.len() < keep {
+            found.push((n, clip(command, COMMAND_SCAN).to_string()));
         }
-        if TOP_KEY.is_match(line) {
-            in_hooks = line.starts_with("hooks");
+    };
+    let mut in_hooks = false;
+    let mut i = 0;
+    while i < body.len() {
+        let (n, line) = body[i];
+        i += 1;
+        if let Some((key, rest)) = top_key(line) {
+            in_hooks = key == "hooks";
+            let inline = rest.trim();
+            if in_hooks && !inline.is_empty() && !inline.starts_with('#') {
+                add(n, inline);
+            }
             continue;
         }
         if !in_hooks {
             continue;
         }
+        let indent = line.len() - line.trim_start().len();
         let t = line.trim();
         let t = t.strip_prefix("- ").map(str::trim_start).unwrap_or(t);
-        if let Some(value) = t.strip_prefix("command:") {
-            let value = value.trim();
-            let value = [('"', '"'), ('\'', '\'')]
-                .iter()
-                .find_map(|(a, b)| value.strip_prefix(*a).and_then(|v| v.strip_suffix(*b)))
-                .unwrap_or(value);
-            if !value.is_empty() && !value.starts_with(['|', '>']) {
-                found.push((n, value.to_string()));
+        let Some(value) = t.strip_prefix("command:") else {
+            continue;
+        };
+        let value = value.trim();
+        if value.is_empty() || value.starts_with(['|', '>']) {
+            // The value is on the lines below, indented more than this one.
+            let mut joined = String::new();
+            while i < body.len() {
+                let next = body[i].1;
+                if !next.trim().is_empty() && next.len() - next.trim_start().len() <= indent {
+                    break;
+                }
+                if joined.len() < COMMAND_SCAN && !next.trim().is_empty() {
+                    if !joined.is_empty() {
+                        joined.push(' ');
+                    }
+                    joined.push_str(next.trim());
+                }
+                i += 1;
             }
+            if !joined.is_empty() {
+                add(n, &joined);
+            }
+        } else {
+            add(n, unquote(value));
         }
     }
-    Vec::new()
+    (found, total)
 }
 
 /// Hook and server findings of everything found. Commands (where written, text) and the texts

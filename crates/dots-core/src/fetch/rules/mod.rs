@@ -44,7 +44,11 @@ pub const GROUPS: [&str; 9] = [
 /// The most of one file the text rules read.
 const TEXT_MAX: u64 = 2 * 1024 * 1024;
 /// A command is searched for file names up to this many bytes.
-const COMMAND_SCAN: usize = 64 * 1024;
+pub(super) const COMMAND_SCAN: usize = 64 * 1024;
+/// All the command text searched for file names and addresses, from every source.
+const COMMANDS_TOTAL: usize = 1024 * 1024;
+const PARTLY_COMMANDS: &str =
+    "only the first 1 MB of hook and server commands was checked for the scripts they run";
 const WARNINGS_MAX: usize = 500;
 /// A group keeps at least this many findings when the list is cut.
 const GROUP_KEEPS: usize = 20;
@@ -172,7 +176,7 @@ fn has_shebang(bytes: &[u8]) -> bool {
 }
 
 /// `text` cut to at most `max` bytes at a character boundary.
-fn clip(text: &str, max: usize) -> &str {
+pub(super) fn clip(text: &str, max: usize) -> &str {
     let mut end = max.min(text.len());
     while !text.is_char_boundary(end) {
         end -= 1;
@@ -182,6 +186,24 @@ fn clip(text: &str, max: usize) -> &str {
 
 fn is_name_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.')
+}
+
+/// Keeps the first entries of `list` whose text adds up to 1 MiB (the last one cut to fit).
+/// True when something was cut.
+fn within_total(list: &mut Vec<(String, String)>) -> bool {
+    let mut used = 0;
+    for i in 0..list.len() {
+        let room = COMMANDS_TOTAL - used;
+        let len = list[i].1.len().min(COMMAND_SCAN);
+        if len > room {
+            let end = clip(&list[i].1, room).len();
+            list[i].1.truncate(end);
+            list.truncate(i + 1);
+            return true;
+        }
+        used += len;
+    }
+    false
 }
 
 /// The files (by relative path or file name) that a command names, each with the index of the
@@ -194,7 +216,12 @@ fn named_files(files: &[(String, PathBuf)], commands: &[Command]) -> HashMap<Str
         .collect::<BTreeSet<_>>()
         .into_iter()
         .collect();
-    let Ok(search) = AhoCorasick::new(&patterns) else {
+    // Overlapping, so a name inside a longer path ("s1.sh" in "scripts/s1.sh") is still found;
+    // the 1 MiB bound on commands keeps its cost in check.
+    let Ok(search) = AhoCorasick::builder()
+        .ascii_case_insensitive(true)
+        .build(&patterns)
+    else {
         return named;
     };
     for (index, (_, text)) in commands.iter().enumerate() {
@@ -250,12 +277,22 @@ pub fn check(root: &Path, commit: &str, unpacked: &Unpacked, findings: &Findings
             || bytes.starts_with(b"---")
             || has_utf16_mark(&bytes)
         {
-            for (line, command) in servers::frontmatter_hooks(&text_of(&bytes)) {
+            let (kept, total) = servers::frontmatter_hooks(&text_of(&bytes), PER_RULE_AND_FILE);
+            for (line, command) in kept {
                 out.push(finding("hooks", "hook", rel, Some(line), &command));
                 host_texts.push((rel.clone(), command.clone()));
                 commands.push((rel.clone(), command));
             }
+            if total > PER_RULE_AND_FILE {
+                out.push(more("hooks", "more", rel, total - PER_RULE_AND_FILE));
+            }
         }
+    }
+    // What is searched is bounded in total, in the order it was gathered.
+    let cut_commands = within_total(&mut commands);
+    let cut_hosts = within_total(&mut host_texts);
+    if cut_commands || cut_hosts {
+        out.push(finding("hooks", "partly_read", "", None, PARTLY_COMMANDS));
     }
     for (path, text) in &host_texts {
         hosts_in(text, |h| note_host(h, path, None));

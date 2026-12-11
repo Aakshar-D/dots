@@ -181,7 +181,7 @@ static DECODE: LazyLock<Regex> = LazyLock::new(|| {
 });
 static SECRET: LazyLock<Regex> = LazyLock::new(|| {
     rx(
-        r"(?i)(?:^|[^A-Za-z0-9])\.(?:ssh|aws)@b|id_rsa|id_ed25519|(?:^|\W)\.env(?:\W|$)|@bcredentials@b|\.npmrc|\.netrc|(?-i:Login Data)|logins\.json|key4\.db|[/\\]User Data@b|Application Support[/\\]Google[/\\]Chrome|\.mozilla[/\\]firefox|BraveSoftware|Microsoft[/\\]Edge|Credential Manager|@b(?:CredRead|CredEnumerate|Get-StoredCredential|cmdkey)@b|keychain|secret-tool|security\s+find-(?:generic|internet)-password",
+        r#"(?i)(?:^|[^A-Za-z0-9])\.(?:ssh|aws)@b|id_rsa|id_ed25519|(?:^|\W)\.env(?:\W|$)|@bcredentials@b|\.npmrc|\.netrc|(?-i:Login Data)|logins\.json|key4\.db|["'/\\](?:user|login) data|(?:user|login) data["'/\\]|Application Support[/\\]Google[/\\]Chrome|\.mozilla[/\\]firefox|BraveSoftware|Microsoft(?:[/\\]|["']\s*,\s*["'])Edge|Credential Manager|@b(?:CredRead|CredEnumerate|Get-StoredCredential|cmdkey)@b|keychain|secret-tool|security\s+find-(?:generic|internet)-password"#,
     )
 });
 static COOKIES: LazyLock<Regex> = LazyLock::new(|| rx(r"(?i)@bcookies@b"));

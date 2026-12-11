@@ -11,12 +11,12 @@ test-support = []
 [dependencies]
 aes-gcm = { version = "0.10.3", features = ["zeroize"] }
 age = { version = "0.12.1", features = ["armor"] }
+aho-corasick = "1"
 anyhow = "1"
 async-trait = "0.1"
 axum = { version = "0.8", features = ["ws"] }
 base64 = "0.22"
 crypto_box = { version = "0.9", features = ["seal"] }
-aho-corasick = "1"
 chrono = { version = "0.4", features = ["serde"] }
 cron = "0.15"
 getrandom = "0.3"
