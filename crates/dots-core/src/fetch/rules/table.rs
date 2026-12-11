@@ -11,7 +11,7 @@ use crate::fetch::is_hidden;
 
 pub(super) const PER_RULE_AND_FILE: usize = 20;
 const LONG_LINE: usize = 5000;
-const SCRIPT_EXTS: [&str; 16] = [
+pub(super) const SCRIPT_EXTS: [&str; 16] = [
     ".sh", ".bash", ".zsh", ".ps1", ".psm1", ".bat", ".cmd", ".py", ".js", ".mjs", ".cjs", ".ts",
     ".rb", ".pl", ".php", ".lua",
 ];
@@ -47,30 +47,23 @@ impl Hits {
 pub(super) struct Rule {
     pub(super) group: &'static str,
     pub(super) rule: &'static str,
-    /// The rule reads the text of the file (and so skips a program or a binary file).
+    /// The rule reads the text of the file (and so skips a binary file).
     pub(super) text: bool,
     pub(super) cap: usize,
-    /// Whether the rule looks at the file with this relative path.
-    pub(super) applies: fn(&str) -> bool,
+    /// Whether the rule looks at the file with this relative path; the flag says the file is
+    /// a script (by name, a `#!` line or because a hook or server command names it).
+    pub(super) applies: fn(&str, bool) -> bool,
     /// Hits for (path, text).
     pub(super) find: fn(&str, &str, &mut Hits),
 }
 
-pub(super) const RULES: [Rule; 12] = [
-    Rule {
-        group: "scripts",
-        rule: "script",
-        text: false,
-        cap: 1,
-        applies: |p| ends_with_any(p, &SCRIPT_EXTS),
-        find: |_, _, h| h.push(None, ""),
-    },
+pub(super) const RULES: [Rule; 11] = [
     Rule {
         group: "install_steps",
         rule: "npm_script",
         text: true,
         cap: PER_RULE_AND_FILE,
-        applies: |p| file_name(p) == "package.json",
+        applies: |p, _| file_name(p) == "package.json",
         find: npm_scripts,
     },
     Rule {
@@ -78,7 +71,7 @@ pub(super) const RULES: [Rule; 12] = [
         rule: "setup_py",
         text: false,
         cap: 1,
-        applies: |p| file_name(p) == "setup.py",
+        applies: |p, _| file_name(p) == "setup.py",
         find: |_, _, h| h.push(None, ""),
     },
     Rule {
@@ -86,7 +79,7 @@ pub(super) const RULES: [Rule; 12] = [
         rule: "makefile",
         text: false,
         cap: 1,
-        applies: |p| matches!(file_name(p), "Makefile" | "makefile" | "GNUmakefile"),
+        applies: |p, _| matches!(file_name(p), "Makefile" | "makefile" | "GNUmakefile"),
         find: |_, _, h| h.push(None, ""),
     },
     Rule {
@@ -94,7 +87,7 @@ pub(super) const RULES: [Rule; 12] = [
         rule: "long_line",
         text: true,
         cap: PER_RULE_AND_FILE,
-        applies: |_| true,
+        applies: |_, _| true,
         find: long_lines,
     },
     Rule {
@@ -102,7 +95,7 @@ pub(super) const RULES: [Rule; 12] = [
         rule: "eval_decode",
         text: true,
         cap: PER_RULE_AND_FILE,
-        applies: |_| true,
+        applies: |_, _| true,
         find: eval_decode,
     },
     Rule {
@@ -110,7 +103,7 @@ pub(super) const RULES: [Rule; 12] = [
         rule: "pipe_to_shell",
         text: true,
         cap: PER_RULE_AND_FILE,
-        applies: |_| true,
+        applies: |_, _| true,
         find: |_, t, h| matching_lines(t, &PIPE_TO_SHELL, h),
     },
     Rule {
@@ -118,7 +111,7 @@ pub(super) const RULES: [Rule; 12] = [
         rule: "encoded_command",
         text: true,
         cap: PER_RULE_AND_FILE,
-        applies: |_| true,
+        applies: |_, _| true,
         find: |_, t, h| matching_lines(t, &ENCODED_COMMAND, h),
     },
     Rule {
@@ -126,7 +119,7 @@ pub(super) const RULES: [Rule; 12] = [
         rule: "hidden_unicode",
         text: true,
         cap: PER_RULE_AND_FILE,
-        applies: |_| true,
+        applies: |_, _| true,
         find: hidden_unicode,
     },
     Rule {
@@ -134,7 +127,7 @@ pub(super) const RULES: [Rule; 12] = [
         rule: "secret_place",
         text: true,
         cap: PER_RULE_AND_FILE,
-        applies: |_| true,
+        applies: |_, _| true,
         find: secret_places,
     },
     Rule {
@@ -143,11 +136,7 @@ pub(super) const RULES: [Rule; 12] = [
         text: true,
         // Every distinct host counts toward the report's list; the report cuts it at 50.
         cap: usize::MAX,
-        applies: |p| {
-            ends_with_any(p, &SCRIPT_EXTS)
-                || ends_with_any(p, &CONFIG_EXTS)
-                || ends_with_any(p, &[".md"])
-        },
+        applies: |p, script| script || ends_with_any(p, &CONFIG_EXTS) || ends_with_any(p, &[".md"]),
         find: hosts,
     },
     Rule {
@@ -155,34 +144,49 @@ pub(super) const RULES: [Rule; 12] = [
         rule: "frontmatter",
         text: true,
         cap: PER_RULE_AND_FILE,
-        applies: |p| ends_with_any(p, &[".md"]),
+        applies: |p, _| ends_with_any(p, &[".md"]),
         find: frontmatter,
     },
 ];
 
 fn rx(pattern: &str) -> Regex {
-    Regex::new(pattern).expect("a fixed pattern")
+    // `@b` is an ASCII word boundary.
+    Regex::new(&pattern.replace("@b", r"(?-u:\b)")).expect("a fixed pattern")
 }
 
+/// What may stand between a pipe and a shell: `sudo -E`, `env A=1`, a path.
+const SHELL: &str = r"(?:(?:sudo|env)(?:\s+(?:-\S+|\w+=\S*))*\s+)*(?:\S*/)?(?:sh|bash|zsh|dash|ksh|python3?|node|pwsh|powershell)@b";
+const FETCH_PS: &str = r"(?:iwr|irm|invoke-webrequest|invoke-restmethod)";
+
 static PIPE_TO_SHELL: LazyLock<Regex> = LazyLock::new(|| {
-    rx(
-        r"(?i)\b(?:(?:curl|wget)\b[^|\n]*\|\s*(?:sudo\s+)?(?:sh|bash)\b|(?:iwr|irm|invoke-webrequest|invoke-restmethod)\b[^|\n]*\|\s*(?:iex|invoke-expression)\b)",
-    )
+    rx(&format!(
+        r"(?i)(?:(?:curl|wget)@b[^\n]*\|\s*{SHELL}|@b(?:{FETCH_PS}|downloadstring)@b[^\n]*\|\s*(?:iex|invoke-expression)@b|(?:sh|bash|zsh|dash|ksh|source|\.)\s+<\(\s*(?:curl|wget)@b|@b(?:iex|invoke-expression)@b[\s(\x22'$]*(?:{FETCH_PS}|new-object\s+(?:system\.)?net\.webclient)@b)"
+    ))
 });
-static ENCODED_COMMAND: LazyLock<Regex> =
-    LazyLock::new(|| rx(r"(?i)\b(?:powershell|pwsh)\b.*\s-(?:e|ec|enc|encodedcommand)\b"));
-static EVAL: LazyLock<Regex> = LazyLock::new(|| rx(r"\b(?:eval|Function)\("));
+static ENCODED_COMMAND: LazyLock<Regex> = LazyLock::new(|| {
+    // PowerShell takes any prefix of -EncodedCommand (and -EC).
+    let word = "encodedcommand";
+    let mut flags: Vec<&str> = (1..=word.len()).map(|n| &word[..n]).collect();
+    flags.push("ec");
+    rx(&format!(
+        r"(?i)@b(?:powershell|pwsh)@b.*\s-(?:{})@b",
+        flags.join("|")
+    ))
+});
+static EVAL: LazyLock<Regex> = LazyLock::new(|| rx(r#"@b(?:eval(?:\s|["'(])|Function\s*\()"#));
 static DECODE: LazyLock<Regex> = LazyLock::new(|| {
     rx(
-        r#"atob\(|Buffer\.from\([^)]*,\s*['"]base64['"]|base64\s+-d|FromBase64String|[A-Za-z0-9+/]{200,}"#,
+        r#"atob\s*\(|Buffer\.from\s*\(.*['"]base64['"]|base64\s+(?:-d|-D|--decode)@b|FromBase64String|b64decode|[A-Za-z0-9+/]{200,}"#,
     )
 });
 static SECRET: LazyLock<Regex> = LazyLock::new(|| {
     rx(
-        r"\.ssh/|id_rsa|id_ed25519|\.aws[/\\]credentials|(?:^|\W)\.env(?:\W|$)|credentials\.json|\.npmrc|\.netrc|Login Data|logins\.json|key4\.db|\b(?:CredRead|CredEnumerate|Get-StoredCredential|cmdkey)\b|security\s+find-(?:generic|internet)-password|secret-tool",
+        r"(?i)(?:^|[^A-Za-z0-9])\.(?:ssh|aws)@b|id_rsa|id_ed25519|(?:^|\W)\.env(?:\W|$)|@bcredentials@b|\.npmrc|\.netrc|(?-i:Login Data)|logins\.json|key4\.db|[/\\]User Data@b|Application Support[/\\]Google[/\\]Chrome|\.mozilla[/\\]firefox|BraveSoftware|Microsoft[/\\]Edge|Credential Manager|@b(?:CredRead|CredEnumerate|Get-StoredCredential|cmdkey)@b|keychain|secret-tool|security\s+find-(?:generic|internet)-password",
     )
 });
-static URL: LazyLock<Regex> = LazyLock::new(|| rx(r#"(?i)\bhttps?://([^\s/?#"'<>\\)\]}`,;|]+)"#));
+static COOKIES: LazyLock<Regex> = LazyLock::new(|| rx(r"(?i)@bcookies@b"));
+static BROWSER: LazyLock<Regex> = LazyLock::new(|| rx(r"(?i)@b(?:chrome|edge|firefox)@b"));
+static URL: LazyLock<Regex> = LazyLock::new(|| rx(r#"(?i)@bhttps?://([^\s/?#"'<>\\)\]}`,;|]+)"#));
 static FRONT_KEY: LazyLock<Regex> =
     LazyLock::new(|| rx(r"^(?:allowed-tools|permissionMode|mcpServers|hooks)\s*:"));
 
@@ -196,7 +200,7 @@ pub(super) fn ends_with_any(path: &str, exts: &[&str]) -> bool {
 }
 
 /// `(line number, line)` of a text: lines split on `\n`, a trailing `\r` removed.
-fn lines(text: &str) -> impl Iterator<Item = (u32, &str)> {
+pub(super) fn lines(text: &str) -> impl Iterator<Item = (u32, &str)> {
     text.split('\n')
         .map(|l| l.strip_suffix('\r').unwrap_or(l))
         .enumerate()
@@ -251,10 +255,7 @@ fn hidden_unicode(_: &str, text: &str, hits: &mut Hits) {
 
 fn secret_places(_: &str, text: &str, hits: &mut Hits) {
     for (n, line) in lines(text) {
-        let cookies = line.contains("Cookies")
-            && ["Chrome", "Edge", "Firefox"]
-                .iter()
-                .any(|b| line.contains(b));
+        let cookies = COOKIES.is_match(line) && BROWSER.is_match(line);
         if cookies || SECRET.is_match(line) {
             hits.push(Some(n), line);
         }

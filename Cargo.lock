@@ -1678,6 +1678,7 @@ version = "0.5.8"
 dependencies = [
  "aes-gcm",
  "age",
+ "aho-corasick",
  "anyhow",
  "async-imap",
  "async-trait",

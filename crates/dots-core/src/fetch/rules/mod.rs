@@ -10,16 +10,20 @@
 mod servers;
 mod table;
 
-use std::collections::BTreeMap;
+use std::borrow::Cow;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
+use aho_corasick::AhoCorasick;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use self::servers::Command;
-use self::table::{ends_with_any, file_name, hosts_in, Hits, PER_RULE_AND_FILE, RULES};
+use self::table::{
+    ends_with_any, file_name, hosts_in, Hits, PER_RULE_AND_FILE, RULES, SCRIPT_EXTS,
+};
 use crate::fetch::found::Findings;
 use crate::fetch::unpack::Unpacked;
 use crate::fetch::{escape, Finding, Report};
@@ -39,12 +43,18 @@ pub const GROUPS: [&str; 9] = [
 
 /// The most of one file the text rules read.
 const TEXT_MAX: u64 = 2 * 1024 * 1024;
+/// A command is searched for file names up to this many bytes.
+const COMMAND_SCAN: usize = 64 * 1024;
 const WARNINGS_MAX: usize = 500;
+/// A group keeps at least this many findings when the list is cut.
+const GROUP_KEEPS: usize = 20;
 const HOSTS_MAX: usize = 50;
 const PLACEHOLDER: &str = "${CLAUDE_PLUGIN_ROOT}";
 
 const NOTHING: &str = "Nothing to add was found in this folder. Sage looks for \
 .claude-plugin/plugin.json, .claude-plugin/marketplace.json, .mcp.json and server.json.";
+
+const PARTLY_READ: &str = "only the first 2 MB of this file was checked";
 
 const PROGRAM_EXTS: [&str; 6] = [".exe", ".dll", ".so", ".dylib", ".node", ".jar"];
 
@@ -128,6 +138,81 @@ fn more(group: &str, rule: &str, path: &str, n: usize) -> Finding {
     finding(group, rule, path, None, &format!("and {n} more"))
 }
 
+/// The text of a file: UTF-16 (with a byte order mark) decoded as such, anything else as
+/// UTF-8 with invalid bytes replaced; a leading byte order mark is dropped.
+fn text_of(bytes: &[u8]) -> Cow<'_, str> {
+    let utf16 = |rest: &[u8], unit: fn([u8; 2]) -> u16| {
+        let units: Vec<u16> = rest.chunks_exact(2).map(|c| unit([c[0], c[1]])).collect();
+        Cow::Owned(String::from_utf16_lossy(&units))
+    };
+    if let Some(rest) = bytes.strip_prefix(&[0xFF, 0xFE]) {
+        return utf16(rest, u16::from_le_bytes);
+    }
+    if let Some(rest) = bytes.strip_prefix(&[0xFE, 0xFF]) {
+        return utf16(rest, u16::from_be_bytes);
+    }
+    match String::from_utf8_lossy(bytes) {
+        Cow::Borrowed(b) => Cow::Borrowed(b.strip_prefix('\u{feff}').unwrap_or(b)),
+        Cow::Owned(o) => match o.strip_prefix('\u{feff}') {
+            Some(rest) => Cow::Owned(rest.to_string()),
+            None => Cow::Owned(o),
+        },
+    }
+}
+
+fn has_utf16_mark(bytes: &[u8]) -> bool {
+    bytes.starts_with(&[0xFF, 0xFE]) || bytes.starts_with(&[0xFE, 0xFF])
+}
+
+fn has_shebang(bytes: &[u8]) -> bool {
+    bytes
+        .strip_prefix(&[0xEF, 0xBB, 0xBF])
+        .unwrap_or(bytes)
+        .starts_with(b"#!")
+}
+
+/// `text` cut to at most `max` bytes at a character boundary.
+fn clip(text: &str, max: usize) -> &str {
+    let mut end = max.min(text.len());
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
+}
+
+fn is_name_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.')
+}
+
+/// The files (by relative path or file name) that a command names, each with the index of the
+/// first command that names it. One search over each command, whatever the number of files.
+fn named_files(files: &[(String, PathBuf)], commands: &[Command]) -> HashMap<String, usize> {
+    let mut named = HashMap::new();
+    let patterns: Vec<&str> = files
+        .iter()
+        .flat_map(|(rel, _)| [rel.as_str(), file_name(rel)])
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let Ok(search) = AhoCorasick::new(&patterns) else {
+        return named;
+    };
+    for (index, (_, text)) in commands.iter().enumerate() {
+        let text = clip(text, COMMAND_SCAN);
+        let bytes = text.as_bytes();
+        for found in search.find_overlapping_iter(text) {
+            let before = found.start() > 0 && is_name_byte(bytes[found.start() - 1]);
+            let after = found.end() < bytes.len() && is_name_byte(bytes[found.end()]);
+            if !before && !after {
+                named
+                    .entry(patterns[found.pattern().as_usize()].to_string())
+                    .or_insert(index);
+            }
+        }
+    }
+    named
+}
+
 // ---- check ----
 
 /// The report for the folder `root`, which holds the files of `commit`.
@@ -156,57 +241,94 @@ pub fn check(root: &Path, commit: &str, unpacked: &Unpacked, findings: &Findings
             })
             .or_insert(new);
     };
+    let files = walk(root);
+
+    // Hook commands written in the frontmatter of Markdown files.
+    for (rel, full) in files.iter().filter(|(r, _)| ends_with_any(r, &[".md"])) {
+        let bytes = read_head(full);
+        if bytes.starts_with(b"\xef\xbb\xbf---")
+            || bytes.starts_with(b"---")
+            || has_utf16_mark(&bytes)
+        {
+            for (line, command) in servers::frontmatter_hooks(&text_of(&bytes)) {
+                out.push(finding("hooks", "hook", rel, Some(line), &command));
+                host_texts.push((rel.clone(), command.clone()));
+                commands.push((rel.clone(), command));
+            }
+        }
+    }
     for (path, text) in &host_texts {
         hosts_in(text, |h| note_host(h, path, None));
     }
+    let named = named_files(&files, &commands);
 
-    for (rel, full) in walk(root) {
-        let bytes = read_head(&full);
+    for (rel, full) in &files {
+        let bytes = read_head(full);
         let magic = program_magic(&bytes);
         if let Some(label) = magic {
-            out.push(finding("programs", "magic", &rel, None, label));
-        } else if ends_with_any(&rel, &PROGRAM_EXTS) {
+            out.push(finding("programs", "magic", rel, None, label));
+        } else if ends_with_any(rel, &PROGRAM_EXTS) {
             out.push(finding(
                 "programs",
                 "extension",
-                &rel,
+                rel,
                 None,
                 "its name is that of a program",
             ));
         }
-        let is_text = magic.is_none() && !bytes[..bytes.len().min(8192)].contains(&0);
-        let decoded = String::from_utf8_lossy(if is_text { &bytes[..] } else { &[][..] });
-        let text = decoded.strip_prefix('\u{feff}').unwrap_or(&decoded);
+        // A file is a script by its name, a `#!` line, or because a command names it.
+        let named_by = [named.get(rel), named.get(file_name(rel))]
+            .into_iter()
+            .flatten()
+            .min();
+        let script = ends_with_any(rel, &SCRIPT_EXTS) || has_shebang(&bytes) || named_by.is_some();
+        match named_by {
+            Some(index) => out.push(finding(
+                "scripts",
+                "script_run",
+                rel,
+                None,
+                &commands[*index].1.chars().take(200).collect::<String>(),
+            )),
+            None if script => out.push(finding("scripts", "script", rel, None, "")),
+            None => {}
+        }
+        // A script is read as text even with a NUL or a program's first bytes in it.
+        let is_text = script
+            || has_utf16_mark(&bytes)
+            || (magic.is_none() && !bytes[..bytes.len().min(8192)].contains(&0));
+        if is_text && fs::symlink_metadata(full).is_ok_and(|m| m.len() > TEXT_MAX) {
+            out.push(finding(
+                "hidden_text",
+                "partly_read",
+                rel,
+                None,
+                PARTLY_READ,
+            ));
+        }
+        let text = if is_text {
+            text_of(&bytes)
+        } else {
+            Cow::Borrowed("")
+        };
         for rule in RULES.iter() {
-            if (rule.text && !is_text) || !(rule.applies)(&rel) {
+            if (rule.text && !is_text) || !(rule.applies)(rel, script) {
                 continue;
             }
             let mut hits = Hits::new(rule.cap);
-            (rule.find)(&rel, text, &mut hits);
+            (rule.find)(rel, &text, &mut hits);
             if rule.group == "hosts" {
                 for (line, host) in hits.keep {
-                    note_host(host, &rel, line);
+                    note_host(host, rel, line);
                 }
                 continue;
             }
             for (line, excerpt) in &hits.keep {
-                out.push(finding(rule.group, rule.rule, &rel, *line, excerpt));
+                out.push(finding(rule.group, rule.rule, rel, *line, excerpt));
             }
             if hits.total > hits.keep.len() {
-                out.push(more(rule.group, "more", &rel, hits.total - hits.keep.len()));
+                out.push(more(rule.group, "more", rel, hits.total - hits.keep.len()));
             }
-        }
-    }
-
-    // A script a hook or a server command names is shown first.
-    for f in out.iter_mut().filter(|f| f.rule == "script") {
-        let name = file_name(&f.path).to_string();
-        if let Some((_, command)) = commands
-            .iter()
-            .find(|(_, c)| c.contains(f.path.as_str()) || c.contains(name.as_str()))
-        {
-            f.rule = "script_run".to_string();
-            f.excerpt = command.chars().take(200).collect();
         }
     }
 
@@ -245,26 +367,31 @@ pub fn check(root: &Path, commit: &str, unpacked: &Unpacked, findings: &Findings
     report
 }
 
+/// Where a finding goes: its group, scripts that run first, notes of a cut last.
+fn sort_key(f: &Finding) -> (usize, u8, u8) {
+    let group = GROUPS
+        .iter()
+        .position(|g| *g == f.group)
+        .unwrap_or(usize::MAX);
+    let first = u8::from(!(f.group == "scripts" && f.rule == "script_run"));
+    let note = u8::from(f.rule == "more" || f.rule == "more_hosts");
+    (group, first, note)
+}
+
+/// The order of the report: (sort key, path, line, rule, excerpt).
+fn order(a: &Finding, b: &Finding) -> std::cmp::Ordering {
+    sort_key(a)
+        .cmp(&sort_key(b))
+        .then_with(|| a.path.cmp(&b.path))
+        .then_with(|| a.line.cmp(&b.line))
+        .then_with(|| a.rule.cmp(&b.rule))
+        .then_with(|| a.excerpt.cmp(&b.excerpt))
+}
+
 /// Sorted by (group, scripts that run first, notes of a cut last, path, line, rule), without
 /// repeats, cut to 500. Sorting comes before every cut, so the same folder gives the same list.
 fn order_and_cap(mut list: Vec<Finding>) -> Vec<Finding> {
-    let key = |f: &Finding| {
-        let group = GROUPS
-            .iter()
-            .position(|g| *g == f.group)
-            .unwrap_or(usize::MAX);
-        let first = u8::from(!(f.group == "scripts" && f.rule == "script_run"));
-        let note = u8::from(f.rule == "more" || f.rule == "more_hosts");
-        (group, first, note)
-    };
-    list.sort_by(|a, b| {
-        key(a)
-            .cmp(&key(b))
-            .then_with(|| a.path.cmp(&b.path))
-            .then_with(|| a.line.cmp(&b.line))
-            .then_with(|| a.rule.cmp(&b.rule))
-            .then_with(|| a.excerpt.cmp(&b.excerpt))
-    });
+    list.sort_by(order);
     list.dedup_by(|b, a| a == b && a.rule != "more");
 
     let mut kept: Vec<Finding> = Vec::new();
@@ -288,22 +415,59 @@ fn order_and_cap(mut list: Vec<Finding>) -> Vec<Finding> {
     for ((group, _, path), n) in cut {
         kept.push(more(&group, "more", &path, n));
     }
-    kept.sort_by(|a, b| {
-        key(a)
-            .cmp(&key(b))
-            .then_with(|| a.path.cmp(&b.path))
-            .then_with(|| a.line.cmp(&b.line))
-            .then_with(|| a.rule.cmp(&b.rule))
-            .then_with(|| a.excerpt.cmp(&b.excerpt))
-    });
+    kept.sort_by(order);
 
     if kept.len() > WARNINGS_MAX {
-        let n = kept.len() - (WARNINGS_MAX - 1);
-        let group = kept[WARNINGS_MAX - 1].group.clone();
-        kept.truncate(WARNINGS_MAX - 1);
-        kept.push(more(&group, "more", "", n));
+        kept = cut_fairly(kept);
     }
     kept
+}
+
+/// Cuts a sorted list to 500. Every group keeps its first 20 findings (all when it has fewer),
+/// the room left is filled in sorted order, and each group that lost findings gets its own
+/// `more` row, so no group is gone without a note.
+fn cut_fairly(sorted: Vec<Finding>) -> Vec<Finding> {
+    let mut sizes: BTreeMap<&str, usize> = BTreeMap::new();
+    for f in &sorted {
+        *sizes.entry(f.group.as_str()).or_default() += 1;
+    }
+    // A group that can lose findings adds one note row.
+    let may_lose = sizes.values().filter(|n| **n > GROUP_KEEPS).count();
+    let room = WARNINGS_MAX.saturating_sub(may_lose);
+    let mut in_group: BTreeMap<&str, usize> = BTreeMap::new();
+    let mut keep = vec![false; sorted.len()];
+    let mut taken = 0;
+    for (i, f) in sorted.iter().enumerate() {
+        let n = in_group.entry(f.group.as_str()).or_default();
+        *n += 1;
+        if *n <= GROUP_KEEPS {
+            keep[i] = true;
+            taken += 1;
+        }
+    }
+    for k in keep.iter_mut() {
+        if taken >= room {
+            break;
+        }
+        if !*k {
+            *k = true;
+            taken += 1;
+        }
+    }
+    let mut lost: BTreeMap<String, usize> = BTreeMap::new();
+    let mut out = Vec::new();
+    for (f, k) in sorted.into_iter().zip(keep) {
+        if k {
+            out.push(f);
+        } else {
+            *lost.entry(f.group).or_default() += 1;
+        }
+    }
+    for (group, n) in lost {
+        out.push(more(&group, "more", "", n));
+    }
+    out.sort_by(order);
+    out
 }
 
 // ---- the hash ----

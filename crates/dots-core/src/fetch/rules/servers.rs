@@ -2,12 +2,15 @@
 //! variables they read and which host they call. Paths are relative to the linked folder and
 //! the plugin root stays `${CLAUDE_PLUGIN_ROOT}`, so no holding folder path appears.
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
 
+use regex::Regex;
 use serde_json::Value;
 
+use super::table::lines;
 use super::{finding, PLACEHOLDER};
 use crate::fetch::found::{hook_commands, server_config, Findings, FoundKind};
 use crate::fetch::Finding;
@@ -18,6 +21,12 @@ use crate::library::McpServerConfig;
 const JSON_MAX: u64 = 1024 * 1024;
 
 // ---- hooks and servers ----
+
+static REFERENCE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\$\{([A-Za-z_][A-Za-z0-9_]*)").expect("a fixed pattern"));
+/// A line that starts a top-level key of a frontmatter.
+static TOP_KEY: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^[A-Za-z_][A-Za-z0-9_-]*\s*:").expect("a fixed pattern"));
 
 /// A command a hook or a server would run: where it is written and its text.
 pub(super) type Command = (String, String);
@@ -51,6 +60,20 @@ fn scheme_and_host(url: &str) -> Option<String> {
     Some(format!("{scheme}://{authority}").to_lowercase())
 }
 
+/// Names of `${NAME}` references in `texts`, sorted and without repeats; the plugin root is the
+/// one every plugin has and is not listed.
+fn references<'a>(texts: impl IntoIterator<Item = &'a str>) -> BTreeSet<String> {
+    let mut names = BTreeSet::new();
+    for text in texts {
+        for caps in REFERENCE.captures_iter(text) {
+            if &caps[1] != "CLAUDE_PLUGIN_ROOT" {
+                names.insert(caps[1].to_string());
+            }
+        }
+    }
+    names
+}
+
 fn server_findings(
     config: &McpServerConfig,
     path: &str,
@@ -59,9 +82,13 @@ fn server_findings(
     hosts: &mut Vec<(String, String)>,
 ) {
     let group = "server_commands";
-    match config {
+    let mut pairs: Vec<(&str, String)> = Vec::new();
+    let names = match config {
         McpServerConfig::Stdio {
-            command, args, env, ..
+            command,
+            args,
+            cwd,
+            env,
         } => {
             let line = std::iter::once(command.as_str())
                 .chain(args.iter().map(String::as_str))
@@ -69,20 +96,66 @@ fn server_findings(
                 .join(" ");
             out.push(finding(group, "command", path, None, &line));
             commands.push((path.to_string(), line));
-            for key in env.keys() {
-                out.push(finding(group, "variable", path, None, key));
-            }
+            pairs.extend(env.iter().map(|(k, v)| ("env", format!("{k}={v}"))));
+            references(
+                std::iter::once(command.as_str())
+                    .chain(args.iter().map(String::as_str))
+                    .chain(cwd.as_deref())
+                    .chain(env.values().map(String::as_str)),
+            )
         }
         McpServerConfig::Http { url, headers } => {
             if let Some(host) = scheme_and_host(url) {
                 out.push(finding(group, "host", path, None, &host));
             }
             hosts.push((path.to_string(), url.clone()));
-            for name in headers.keys() {
-                out.push(finding(group, "variable", path, None, name));
+            pairs.extend(headers.iter().map(|(k, v)| ("header", format!("{k}: {v}"))));
+            references(std::iter::once(url.as_str()).chain(headers.values().map(String::as_str)))
+        }
+    };
+    for name in names {
+        out.push(finding(group, "variable", path, None, &name));
+    }
+    for (rule, text) in pairs {
+        out.push(finding(group, rule, path, None, &text));
+    }
+}
+
+/// The commands in the `hooks:` block of the frontmatter of a Markdown file, with their line
+/// numbers: inside the block (the lines under a top-level `hooks:` key), any line that starts
+/// with `command:` or `- command:`. A frontmatter that is never closed gives none.
+pub(super) fn frontmatter_hooks(text: &str) -> Vec<(u32, String)> {
+    let mut all = lines(text);
+    if all.next().is_none_or(|(_, l)| l.trim_end() != "---") {
+        return Vec::new();
+    }
+    let mut found = Vec::new();
+    let mut in_hooks = false;
+    for (n, line) in all {
+        if line.trim_end() == "---" {
+            return found;
+        }
+        if TOP_KEY.is_match(line) {
+            in_hooks = line.starts_with("hooks");
+            continue;
+        }
+        if !in_hooks {
+            continue;
+        }
+        let t = line.trim();
+        let t = t.strip_prefix("- ").map(str::trim_start).unwrap_or(t);
+        if let Some(value) = t.strip_prefix("command:") {
+            let value = value.trim();
+            let value = [('"', '"'), ('\'', '\'')]
+                .iter()
+                .find_map(|(a, b)| value.strip_prefix(*a).and_then(|v| v.strip_suffix(*b)))
+                .unwrap_or(value);
+            if !value.is_empty() && !value.starts_with(['|', '>']) {
+                found.push((n, value.to_string()));
             }
         }
     }
+    Vec::new()
 }
 
 /// Hook and server findings of everything found. Commands (where written, text) and the texts
