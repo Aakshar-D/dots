@@ -24,6 +24,9 @@ const REFUSED_REDIRECT: &str = "GitHub sent Sage to a place it does not trust, s
 /// How many refs a `tree` or `blob` link is tried with, the longest first.
 const MAX_REFS: usize = 6;
 const MAX_REDIRECTS: usize = 3;
+/// How many annotated-tag objects are followed to a commit.
+const MAX_TAG_HOPS: usize = 3;
+const NO_COMMIT_TAG: &str = "This tag does not lead to a commit Sage can read";
 const RESOLVE_TIMEOUT: Duration = Duration::from_secs(30);
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(120);
 
@@ -75,6 +78,8 @@ pub struct GitHub {
     api: String,
     codeload: String,
     allowed: Vec<Origin>,
+    /// What the whole of `resolve` may take.
+    budget: Duration,
 }
 
 impl Default for GitHub {
@@ -121,6 +126,7 @@ impl GitHub {
             api: api.trim_end_matches('/').to_string(),
             codeload: codeload.trim_end_matches('/').to_string(),
             allowed,
+            budget: RESOLVE_TIMEOUT,
         }
     }
 
@@ -169,8 +175,22 @@ impl GitHub {
         }
     }
 
-    /// Resolves a link to one commit of the repository.
+    /// Resolves a link to one commit of the repository. The whole of it runs under one budget.
     pub async fn resolve(&self, link: &RepoLink) -> Result<Resolved> {
+        match tokio::time::timeout(self.budget, self.resolve_inner(link)).await {
+            Ok(result) => result,
+            Err(_) => Err(Error::Other(UNREACHABLE.to_string())),
+        }
+    }
+
+    /// A shorter budget for `resolve`. For tests.
+    #[doc(hidden)]
+    pub fn with_budget(mut self, budget: Duration) -> GitHub {
+        self.budget = budget;
+        self
+    }
+
+    async fn resolve_inner(&self, link: &RepoLink) -> Result<Resolved> {
         let (owner, repo) = (link.owner.as_str(), link.repo.as_str());
         let done = |commit: String, ref_name: Option<String>, folder: String| Resolved {
             owner: owner.to_string(),
@@ -181,47 +201,120 @@ impl GitHub {
         };
         match &link.at {
             LinkAt::Head => {
+                let default = self.default_branch(owner, repo).await?;
                 let commit = self
-                    .commit_of(owner, repo, "HEAD")
+                    .ref_commit(owner, repo, "heads", &default)
                     .await?
                     .ok_or_else(not_found)?;
-                let default = self.default_branch(owner, repo).await?;
                 Ok(done(commit, Some(default), String::new()))
             }
             LinkAt::Commit(hex) => {
-                let hex = hex.to_ascii_lowercase();
                 let commit = self
-                    .commit_of(owner, repo, &hex)
+                    .commit_id(owner, repo, &hex.to_ascii_lowercase())
                     .await?
-                    .filter(|sha| sha.starts_with(&hex))
                     .ok_or_else(not_found)?;
-                self.own_commit(owner, repo, &commit).await?;
                 Ok(done(commit, None, String::new()))
             }
             LinkAt::Tree(text) | LinkAt::Blob(text) => {
                 let parts: Vec<&str> = text.split('/').collect();
                 // A file's own name is never part of its ref or of its folder.
                 let (longest, end) = match &link.at {
-                    LinkAt::Blob(_) => (parts.len().saturating_sub(1), parts.len() - 1),
+                    LinkAt::Blob(_) => {
+                        (parts.len().saturating_sub(1), parts.len().saturating_sub(1))
+                    }
                     _ => (parts.len(), parts.len()),
                 };
                 for take in (1..=longest).rev().take(MAX_REFS) {
-                    let candidate = parts[..take].join("/");
-                    let Some(commit) = self.commit_of(owner, repo, &candidate).await? else {
+                    let name = &parts[..take];
+                    // A dot or empty part would be folded into the path by the URL parser.
+                    if name.iter().any(|p| p.is_empty() || *p == "." || *p == "..") {
                         continue;
-                    };
-                    let folder = parts[take..end].join("/");
-                    if is_commit_id(&candidate)
-                        && commit.starts_with(&candidate.to_ascii_lowercase())
-                    {
-                        self.own_commit(owner, repo, &commit).await?;
-                        return Ok(done(commit, None, folder));
                     }
-                    return Ok(done(commit, Some(candidate), folder));
+                    let candidate = name.join("/");
+                    let folder = parts[take..end].join("/");
+                    // Only a branch or a tag: a pull request's head, or any other ref GitHub
+                    // serves under the repository's name, is not one.
+                    for kind in ["heads", "tags"] {
+                        if let Some(commit) = self.ref_commit(owner, repo, kind, &candidate).await?
+                        {
+                            return Ok(done(commit, Some(candidate), folder));
+                        }
+                    }
+                    if take == 1 {
+                        if let Some(commit) = self
+                            .commit_id(owner, repo, &candidate.to_ascii_lowercase())
+                            .await?
+                        {
+                            return Ok(done(commit, None, folder));
+                        }
+                    }
                 }
                 Err(not_found())
             }
         }
+    }
+
+    /// The commit of the branch (`heads`) or tag (`tags`) `name`, or `None` when the repository
+    /// has none of that name. An annotated tag is followed to its commit, at most three hops.
+    async fn ref_commit(
+        &self,
+        owner: &str,
+        repo: &str,
+        kind: &str,
+        name: &str,
+    ) -> Result<Option<String>> {
+        let encoded: Vec<String> = name.split('/').map(|part| encode(part, false)).collect();
+        let url = format!(
+            "{}/repos/{}/{}/git/ref/{kind}/{}",
+            self.api,
+            encode(owner, false),
+            encode(repo, false),
+            encoded.join("/")
+        );
+        let Some(body) = self.json_or_none(&url).await? else {
+            return Ok(None);
+        };
+        // The answer must be for exactly the ref asked about.
+        if body.get("ref").and_then(Value::as_str) != Some(&format!("refs/{kind}/{name}")) {
+            return Ok(None);
+        }
+        let (mut sha, mut object_kind) = object_of(&body)?;
+        let mut hops = 0;
+        loop {
+            match object_kind.as_str() {
+                "commit" => return Ok(Some(sha)),
+                "tag" if hops < MAX_TAG_HOPS => {}
+                _ => return Err(Error::Other(NO_COMMIT_TAG.to_string())),
+            }
+            hops += 1;
+            let url = format!(
+                "{}/repos/{}/{}/git/tags/{sha}",
+                self.api,
+                encode(owner, false),
+                encode(repo, false)
+            );
+            let Some(tag) = self.json_or_none(&url).await? else {
+                return Err(Error::Other(NO_COMMIT_TAG.to_string()));
+            };
+            (sha, object_kind) = object_of(&tag)?;
+        }
+    }
+
+    /// A commit named by its (short) id: GitHub must know it, the answer must start with what
+    /// was asked, and it must be in the default branch. `None` when it is not a commit id or
+    /// GitHub does not know it.
+    async fn commit_id(&self, owner: &str, repo: &str, hex: &str) -> Result<Option<String>> {
+        if !is_commit_id(hex) {
+            return Ok(None);
+        }
+        let Some(commit) = self.commit_of(owner, repo, hex).await? else {
+            return Ok(None);
+        };
+        if !commit.starts_with(hex) {
+            return Ok(None);
+        }
+        self.own_commit(owner, repo, &commit).await?;
+        Ok(Some(commit))
     }
 
     /// The sha a ref resolves to, or `None` when GitHub does not know it (404 or 422).
@@ -263,6 +356,18 @@ impl GitHub {
     async fn json(&self, url: &str) -> Result<Value> {
         let response = check(self.get(url, None, RESOLVE_TIMEOUT).await?)?;
         response.json::<Value>().await.map_err(|_| {
+            Error::Other("GitHub answered with something Sage cannot read".to_string())
+        })
+    }
+
+    /// Like `json`, but a 404 is `None`.
+    async fn json_or_none(&self, url: &str) -> Result<Option<Value>> {
+        let response = self.get(url, None, RESOLVE_TIMEOUT).await?;
+        if response.status() == StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        let response = check(response)?;
+        response.json::<Value>().await.map(Some).map_err(|_| {
             Error::Other("GitHub answered with something Sage cannot read".to_string())
         })
     }
@@ -399,6 +504,19 @@ fn check(response: Response) -> Result<Response> {
         "GitHub answered with status {}",
         status.as_u16()
     )))
+}
+
+/// The `object` of a ref or a tag answer: its sha (40 lower-case hex) and type.
+fn object_of(body: &Value) -> Result<(String, String)> {
+    let object = body.get("object");
+    let sha = object.and_then(|o| o.get("sha")).and_then(Value::as_str);
+    let kind = object.and_then(|o| o.get("type")).and_then(Value::as_str);
+    match (sha, kind) {
+        (Some(sha), Some(kind)) if is_sha(sha) => Ok((sha.to_string(), kind.to_string())),
+        _ => Err(Error::Other(
+            "GitHub answered with something that is not a commit id".to_string(),
+        )),
+    }
 }
 
 /// 40 lower-case hex digits.

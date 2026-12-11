@@ -7,6 +7,7 @@ use std::collections::HashMap;
 use std::io::Write;
 use std::sync::{Arc, Mutex};
 
+use axum::body::{Body, Bytes};
 use axum::extract::State;
 use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
@@ -14,6 +15,16 @@ use axum::Router;
 use serde_json::json;
 
 type Key3 = (String, String, String);
+
+/// How an archive is sent.
+enum Serve {
+    /// With a `Content-Length`.
+    Whole(Vec<u8>),
+    /// Chunked, with no `Content-Length`, as codeload does.
+    Streamed(Vec<u8>),
+    /// Chunked, then the connection breaks before the end.
+    Broken(Vec<u8>),
+}
 
 #[derive(Default)]
 struct Fake {
@@ -23,7 +34,14 @@ struct Fake {
     commits: HashMap<Key3, String>,
     /// The `status` the compare call answers for a sha.
     compares: HashMap<Key3, String>,
-    archives: HashMap<Key3, Vec<u8>>,
+    archives: HashMap<Key3, Serve>,
+    /// What `git/ref/<kind>/<name>` answers, by `(owner, repo, "refs/<kind>/<name>")`: the `ref`
+    /// it names, the object's sha and its type.
+    refs: HashMap<Key3, (String, String, String)>,
+    /// What `git/tags/<sha>` answers: the object's sha and type.
+    tag_objects: HashMap<Key3, (String, String)>,
+    /// Every request waits this long before it is answered.
+    delay_ms: u64,
     /// Paths answered with a fixed status and headers, before anything else.
     fails: HashMap<String, (u16, Vec<(String, String)>)>,
     redirects: HashMap<String, String>,
@@ -116,7 +134,97 @@ impl FakeGitHub {
 
     /// The archive codeload serves for `sha`.
     pub fn archive(&self, owner: &str, repo: &str, sha: &str, bytes: Vec<u8>) -> &Self {
-        self.fake().archives.insert(key(owner, repo, sha), bytes);
+        self.fake()
+            .archives
+            .insert(key(owner, repo, sha), Serve::Whole(bytes));
+        self
+    }
+
+    /// The archive, sent chunked with no `Content-Length`.
+    pub fn archive_streamed(&self, owner: &str, repo: &str, sha: &str, bytes: Vec<u8>) -> &Self {
+        self.fake()
+            .archives
+            .insert(key(owner, repo, sha), Serve::Streamed(bytes));
+        self
+    }
+
+    /// The archive, chunked, but the connection breaks after these bytes.
+    pub fn archive_broken(&self, owner: &str, repo: &str, sha: &str, bytes: Vec<u8>) -> &Self {
+        self.fake()
+            .archives
+            .insert(key(owner, repo, sha), Serve::Broken(bytes));
+        self
+    }
+
+    /// `refs/heads/<name>` is a branch at `sha`.
+    pub fn branch(&self, owner: &str, repo: &str, name: &str, sha: &str) -> &Self {
+        self.git_ref(owner, repo, &format!("refs/heads/{name}"), sha, "commit")
+    }
+
+    /// `refs/tags/<name>` is a lightweight tag at `sha`.
+    pub fn tag(&self, owner: &str, repo: &str, name: &str, sha: &str) -> &Self {
+        self.git_ref(owner, repo, &format!("refs/tags/{name}"), sha, "commit")
+    }
+
+    /// `refs/tags/<name>` is an annotated tag: the ref points at the tag object `tag_sha`,
+    /// which points at `target_sha` of type `target_type`.
+    pub fn annotated_tag(
+        &self,
+        owner: &str,
+        repo: &str,
+        name: &str,
+        tag_sha: &str,
+        target_sha: &str,
+        target_type: &str,
+    ) -> &Self {
+        self.git_ref(owner, repo, &format!("refs/tags/{name}"), tag_sha, "tag");
+        self.tag_object(owner, repo, tag_sha, target_sha, target_type)
+    }
+
+    /// The tag object `tag_sha` points at `target_sha` of type `target_type`.
+    pub fn tag_object(
+        &self,
+        owner: &str,
+        repo: &str,
+        tag_sha: &str,
+        target_sha: &str,
+        target_type: &str,
+    ) -> &Self {
+        self.fake().tag_objects.insert(
+            key(owner, repo, tag_sha),
+            (target_sha.to_string(), target_type.to_string()),
+        );
+        self
+    }
+
+    /// Any ref, as `refs/pull/7/head`: the `git/ref` call answers for it, as GitHub's does.
+    pub fn git_ref(&self, owner: &str, repo: &str, full: &str, sha: &str, kind: &str) -> &Self {
+        self.fake().refs.insert(
+            key(owner, repo, full),
+            (full.to_string(), sha.to_string(), kind.to_string()),
+        );
+        self
+    }
+
+    /// The `git/ref` call for `full` names another ref in its answer.
+    pub fn ref_answering(
+        &self,
+        owner: &str,
+        repo: &str,
+        full: &str,
+        named: &str,
+        sha: &str,
+    ) -> &Self {
+        self.fake().refs.insert(
+            key(owner, repo, full),
+            (named.to_string(), sha.to_string(), "commit".to_string()),
+        );
+        self
+    }
+
+    /// Every request waits this long before it is answered.
+    pub fn delay(&self, millis: u64) -> &Self {
+        self.fake().delay_ms = millis;
         self
     }
 
@@ -187,6 +295,10 @@ async fn handle(
     headers: HeaderMap,
 ) -> Response {
     let path = uri.path().to_string();
+    let delay = state.lock().unwrap().delay_ms;
+    if delay > 0 {
+        tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
+    }
     let mut fake = state.lock().unwrap();
     let mut line = format!("{method} {path}");
     if headers.contains_key("authorization") {
@@ -201,6 +313,32 @@ async fn handle(
     }
     let parts: Vec<&str> = path.split('/').collect();
     match parts.as_slice() {
+        ["", "repos", owner, repo, "git", "ref", rest @ ..] => {
+            let name: Vec<String> = rest.iter().map(|p| decode(p)).collect();
+            let full = format!("refs/{}", name.join("/"));
+            match fake.refs.get(&key(owner, repo, &full)) {
+                Some((named, sha, kind)) => reply(
+                    200,
+                    &[("content-type".to_string(), "application/json".to_string())],
+                    json!({ "ref": named, "object": { "sha": sha, "type": kind } })
+                        .to_string()
+                        .into_bytes(),
+                ),
+                None => not_found(),
+            }
+        }
+        ["", "repos", owner, repo, "git", "tags", sha] => {
+            match fake.tag_objects.get(&key(owner, repo, sha)) {
+                Some((target, kind)) => reply(
+                    200,
+                    &[("content-type".to_string(), "application/json".to_string())],
+                    json!({ "object": { "sha": target, "type": kind } })
+                        .to_string()
+                        .into_bytes(),
+                ),
+                None => not_found(),
+            }
+        }
         ["", "repos", owner, repo, "commits", r] => {
             match fake.commits.get(&key(owner, repo, &decode(r))) {
                 Some(sha) => reply(
@@ -234,15 +372,40 @@ async fn handle(
             }
         }
         ["", owner, repo, "tar.gz", sha] => match fake.archives.get(&key(owner, repo, sha)) {
-            Some(bytes) => reply(
+            Some(Serve::Whole(bytes)) => reply(
                 200,
                 &[("content-type".to_string(), "application/x-gzip".to_string())],
                 bytes.clone(),
             ),
+            Some(Serve::Streamed(bytes)) => streamed(bytes, false),
+            Some(Serve::Broken(bytes)) => streamed(bytes, true),
             None => not_found(),
         },
         _ => not_found(),
     }
+}
+
+/// A body of 16 KiB chunks with no length, ending in a broken connection when `broken`.
+fn streamed(bytes: &[u8], broken: bool) -> Response {
+    let mut chunks: Vec<Result<Bytes, std::io::Error>> = bytes
+        .chunks(16 * 1024)
+        .map(|c| Ok(Bytes::copy_from_slice(c)))
+        .collect();
+    if broken {
+        chunks.push(Err(std::io::Error::other("the connection broke")));
+    }
+    // A pause after each chunk, so the client has the headers and the first bytes (and has
+    // opened its file) before a break arrives.
+    let paced = futures_util::StreamExt::then(futures_util::stream::iter(chunks), |chunk| async {
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        chunk
+    });
+    let mut response = Response::new(Body::from_stream(paced));
+    response.headers_mut().insert(
+        "content-type",
+        HeaderValue::from_static("application/x-gzip"),
+    );
+    response
 }
 
 /// One entry of an archive.
