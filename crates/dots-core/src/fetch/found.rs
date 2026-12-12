@@ -523,6 +523,36 @@ fn mcp_json_servers(root: &Path, out: &mut Findings) -> usize {
     map.len().saturating_sub(LIST_MAX)
 }
 
+/// Whether `id` is a name the package registry itself gives, so that `npx` or `uvx` reads it as
+/// a registry package and not as a path or a GitHub repository (`./x`, `/x`, `user/repo`).
+/// npm: lower case, an optional `@scope/`, at most 214 characters, no part starting with `.`,
+/// `_` or `-`. PyPI: letters, digits, `.`, `_` and `-`, starting and ending with a letter or
+/// digit.
+fn registry_name(npm: bool, id: &str) -> bool {
+    if npm {
+        let part = |p: &str| {
+            p.chars().next().is_some_and(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '~')
+                && p.chars().all(|c| {
+                    c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '.' | '_' | '~' | '-')
+                })
+        };
+        let ok = match id.strip_prefix('@') {
+            Some(scoped) => scoped
+                .split_once('/')
+                .is_some_and(|(scope, name)| part(scope) && part(name)),
+            None => part(id),
+        };
+        ok && id.len() <= 214
+    } else {
+        let edge = |c: Option<char>| c.is_some_and(|c| c.is_ascii_alphanumeric());
+        edge(id.chars().next())
+            && edge(id.chars().last())
+            && id
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+    }
+}
+
 fn safe_token(text: &str) -> bool {
     !text.is_empty()
         && !text.starts_with('-')
@@ -617,7 +647,7 @@ fn registry_server(value: &Value) -> std::result::Result<(String, McpServerConfi
                 .filter(|t| *t != "stdio")
             {
                 Some(format!("package {id:?} uses the transport {t:?}"))
-            } else if !safe_token(id) {
+            } else if !safe_token(id) || !registry_name(kind == "npm", id) {
                 Some(format!("package name {id:?} is not a plain package name"))
             } else if version.is_empty() {
                 Some(format!("package {id:?} has no version"))

@@ -279,6 +279,49 @@ fn server_json_without_a_version_or_of_another_kind() {
 }
 
 #[test]
+fn a_package_name_must_be_one_the_registry_gives() {
+    // A path, an absolute path or `user/repo` would make npx or uvx fetch something that is not
+    // a registry package, while the item says it is one.
+    for (kind, id) in [
+        ("npm", "./x"),
+        ("npm", "/x"),
+        ("npm", "user/repo"),
+        ("npm", "@scope/../x"),
+        ("pypi", "./x"),
+        ("pypi", "/x"),
+        ("pypi", "user/repo"),
+    ] {
+        let d = tempfile::tempdir().unwrap();
+        server_json(
+            d.path(),
+            json!({"name":"a/b","packages":[{"registryType":kind,"identifier":id,"version":"1.0.0"}]}),
+        );
+        let f = find(d.path(), "repo");
+        assert!(f.found.is_empty(), "{kind} {id}: {:?}", f.found);
+        assert_eq!(f.cannot_add.len(), 1, "{kind} {id}");
+        assert!(
+            f.cannot_add[0].why.contains("is not a plain package name"),
+            "{:?}",
+            f.cannot_add
+        );
+    }
+    for (kind, id) in [
+        ("npm", "@acme/s"),
+        ("npm", "left-pad"),
+        ("pypi", "acme-s"),
+        ("pypi", "Acme.S_2"),
+    ] {
+        let d = tempfile::tempdir().unwrap();
+        server_json(
+            d.path(),
+            json!({"name":"a/b","packages":[{"registryType":kind,"identifier":id,"version":"1.0.0"}]}),
+        );
+        let f = find(d.path(), "repo");
+        assert_eq!(f.found.len(), 1, "{kind} {id}: {:?}", f.cannot_add);
+    }
+}
+
+#[test]
 fn a_plugin_over_50_mb_cannot_be_added() {
     let d = tempfile::tempdir().unwrap();
     let r = d.path();
