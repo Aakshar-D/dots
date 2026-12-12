@@ -1320,11 +1320,7 @@ async fn the_update_question_is_built_from_the_offer_alone() {
     assert_eq!(update.items.len(), 1);
     assert_eq!(update.items[0].id, items[0].id);
     assert_eq!(update.items[0].key, "server:.mcp.json#one");
-    let picks: Vec<Pick> = update
-        .items
-        .iter()
-        .map(|i| pick(&i.key, &i.name))
-        .collect();
+    let picks: Vec<Pick> = update.items.iter().map(|i| pick(&i.key, &i.name)).collect();
     let question = rig.repos.question(&update.offer.id, &picks).unwrap();
     assert_eq!(question.adds, vec!["MCP server one".to_string()]);
     assert_eq!(question.sends.len(), 1, "{question:?}");

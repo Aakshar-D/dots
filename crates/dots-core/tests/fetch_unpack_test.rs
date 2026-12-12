@@ -212,8 +212,17 @@ fn name_problem_knows_the_names() {
     }
     // Characters Windows refuses in a name, and the console and superscript device names.
     for bad in [
-        "what?.md", "a<b", "a>b", "a\"b", "a|b", "a*b", "CONIN$", "conout$.txt", "COM¹",
-        "lpt².md", "COM³",
+        "what?.md",
+        "a<b",
+        "a>b",
+        "a\"b",
+        "a|b",
+        "a*b",
+        "CONIN$",
+        "conout$.txt",
+        "COM¹",
+        "lpt².md",
+        "COM³",
     ] {
         assert!(name_problem(bad).is_some(), "{bad:?}");
     }

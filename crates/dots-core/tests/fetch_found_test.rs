@@ -525,8 +525,10 @@ fn a_name_with_a_hidden_character_cannot_be_added() {
     assert_eq!(f.cannot_add.len(), 3, "{:?}", f.cannot_add);
     for c in &f.cannot_add {
         assert!(c.why.contains("hidden character"), "{c:?}");
-        assert!(!c.name.chars().any(|ch| ch.is_control()
-            || matches!(ch, '\u{202e}' | '\u{200b}')));
+        assert!(!c
+            .name
+            .chars()
+            .any(|ch| ch.is_control() || matches!(ch, '\u{202e}' | '\u{200b}')));
     }
     let d = tempfile::tempdir().unwrap();
     w(
@@ -841,7 +843,8 @@ fn a_marketplace_names_one_folder_in_one_spelling_only() {
     #[cfg(windows)]
     for c in &f.cannot_add {
         assert!(
-            c.why.contains("its folder name is not spelled as in the repository"),
+            c.why
+                .contains("its folder name is not spelled as in the repository"),
             "{c:?}"
         );
     }

@@ -12,8 +12,8 @@ use common::fake_mcp::{tool, FakeMcp};
 use common::fetch_rig::{answer, not_found_text, pick, Rig, AGAIN, COPY, SHA, SHA2};
 use dots_core::fetch::review::Verdict;
 use dots_core::fetch::service::{
-    copy_name, AddQuestion, Added, Answer, CommandLine, Fixed, GroupCount, NotAdded, Pick, RepoOffer,
-    Sends, MAX_OFFERS,
+    copy_name, AddQuestion, Added, Answer, CommandLine, Fixed, GroupCount, NotAdded, Pick,
+    RepoOffer, Sends, MAX_OFFERS,
 };
 use dots_core::fetch::GROUPS;
 use dots_core::library::{
@@ -1417,7 +1417,9 @@ async fn nothing_from_the_repository_runs() {
     assert_eq!(added.items.len(), 1, "{:?}", added.not_added);
     assert!(added.not_added.is_empty(), "{:?}", added.not_added);
     let copy = rig.copy_path(COPY);
-    assert!(std::path::Path::new(&copy).join("hooks/hooks.json").is_file());
+    assert!(std::path::Path::new(&copy)
+        .join("hooks/hooks.json")
+        .is_file());
     assert!(std::path::Path::new(&copy).join("package.json").is_file());
     // A spy writes its files as soon as it starts: give anything started the time to show.
     let started = |spy: &FakeMcp| {

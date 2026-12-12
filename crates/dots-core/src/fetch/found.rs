@@ -353,10 +353,7 @@ fn plugin_found(
         key: format!("plugin:{}", parts.join("/")),
         kind: FoundKind::Plugin,
         name: name.clone(),
-        summary: show(
-            &format!("{summary}{}", named(&original, &name)),
-            TEXT_SHOWN,
-        ),
+        summary: show(&format!("{summary}{}", named(&original, &name)), TEXT_SHOWN),
         folder: parts.join("/"),
         registry_package: false,
     })
@@ -450,7 +447,12 @@ fn marketplace(root: &Path, repo: &str, list: &[Value], out: &mut Findings) -> u
         if out.found.iter().any(|f| f.key == key) {
             continue;
         }
-        match plugin_found(root, &parts, &fallback, entry_name.is_none() && parts.is_empty()) {
+        match plugin_found(
+            root,
+            &parts,
+            &fallback,
+            entry_name.is_none() && parts.is_empty(),
+        ) {
             Ok(f) => out.found.push(f),
             Err(c) => out.cannot_add.push(c),
         }
@@ -531,9 +533,13 @@ fn mcp_json_servers(root: &Path, out: &mut Findings) -> usize {
 fn registry_name(npm: bool, id: &str) -> bool {
     if npm {
         let part = |p: &str| {
-            p.chars().next().is_some_and(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '~')
+            p.chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '~')
                 && p.chars().all(|c| {
-                    c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '.' | '_' | '~' | '-')
+                    c.is_ascii_lowercase()
+                        || c.is_ascii_digit()
+                        || matches!(c, '.' | '_' | '~' | '-')
                 })
         };
         let ok = match id.strip_prefix('@') {
@@ -1018,14 +1024,13 @@ impl ServerFiles {
                     .and_then(|m| m.get(name))
                     .ok_or_else(not_found)?;
                 let copy_text = copy.to_string_lossy();
-                let config = plugin::server_config(&with_root(entry, &copy_text))
-                    .map_err(|e| {
-                        Error::Invalid(format!(
-                            "server {}: {}",
-                            show(name, NAME_SHOWN),
-                            show(&e, TEXT_SHOWN)
-                        ))
-                    })?;
+                let config = plugin::server_config(&with_root(entry, &copy_text)).map_err(|e| {
+                    Error::Invalid(format!(
+                        "server {}: {}",
+                        show(name, NAME_SHOWN),
+                        show(&e, TEXT_SHOWN)
+                    ))
+                })?;
                 place(root, copy, config)
             }
             _ => Err(not_found()),

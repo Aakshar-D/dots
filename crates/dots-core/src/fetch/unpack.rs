@@ -67,20 +67,23 @@ pub fn name_problem(name: &str) -> Option<&'static str> {
     if name.ends_with('.') || name.ends_with(' ') {
         return Some("ends in a dot or a space");
     }
-    if name.chars().any(|c| {
-        matches!(c, ':' | '\\' | '<' | '>' | '"' | '|' | '?' | '*') || (c as u32) < 0x20
-    }) {
+    if name
+        .chars()
+        .any(|c| matches!(c, ':' | '\\' | '<' | '>' | '"' | '|' | '?' | '*') || (c as u32) < 0x20)
+    {
         return Some("holds a character Windows does not allow in a name");
     }
     let stem = name.split('.').next().unwrap_or("").trim_end();
     let upper = stem.to_ascii_uppercase();
     // `COM¹`, `LPT²`, `COM³`: Windows reads the superscript digits as device numbers too.
-    let reserved = matches!(upper.as_str(), "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$")
-        || ["COM", "LPT"].iter().any(|p| {
-            upper.strip_prefix(p).is_some_and(|d| {
-                matches!(d.as_bytes(), [b'1'..=b'9']) || matches!(d, "\u{b9}" | "\u{b2}" | "\u{b3}")
-            })
-        });
+    let reserved = matches!(
+        upper.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+    ) || ["COM", "LPT"].iter().any(|p| {
+        upper.strip_prefix(p).is_some_and(|d| {
+            matches!(d.as_bytes(), [b'1'..=b'9']) || matches!(d, "\u{b9}" | "\u{b2}" | "\u{b3}")
+        })
+    });
     if reserved {
         return Some("is a name Windows keeps for a device");
     }

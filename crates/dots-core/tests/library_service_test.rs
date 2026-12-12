@@ -1116,7 +1116,10 @@ async fn a_copy_reached_through_a_link_is_never_deleted() {
     // A junction needs no right of its own on Windows, and a symlink none on Unix: the link is
     // made, or the test fails.
     assert!(make_dir_link(&target, &link), "the link was not made");
-    assert!(link.join("a.md").is_file(), "the link does not reach the target");
+    assert!(
+        link.join("a.md").is_file(),
+        "the link does not reach the target"
+    );
     let id = sourced(&store, "a", &target, &link).await;
     // A path that goes through the link to a folder below it.
     write(&target.join("sub").join("b.md"), "x");
