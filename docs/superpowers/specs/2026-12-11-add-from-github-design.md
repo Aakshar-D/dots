@@ -72,18 +72,18 @@ Accepted forms, parsed with `reqwest::Url` (the parser the fetch itself uses):
 
 Refused, each with its own message: a scheme other than `https`; a host that is not exactly `github.com`; a user name, password or port; a query or a fragment; an owner or repository name outside GitHub's own characters; any other path.
 
-A `<ref>` may hold `/`. Sage tries the longest ref first and takes the first that GitHub resolves; the rest is the folder. *(builder's call)*
+A `<ref>` may hold `/`. Sage tries at most 6 candidates, the longest first. A candidate is a ref only when the repository has a branch or a tag of exactly that name; one that GitHub cannot take as a ref name is not one. The rest is the folder. *(builder's call)*
 
-**A commit must be the repository's own.** GitHub answers for a commit that exists only in a fork under the parent repository's name, so `…/acme/house-tools/commit/<a fork's sha>` would be shown as acme's. When the link names a commit id and not a branch or a tag (a `/commit/` link, or a `<ref>` of 7 to 40 hex digits that is no branch or tag), Sage asks `GET /repos/<owner>/<repo>/compare/<default branch>...<sha>` and goes on only when the answer is `identical` or `behind`: the commit is in the default branch's history. Otherwise it is a block: "This commit is not in the main branch of acme/house-tools. It may come from a fork. Paste a link to a branch or a tag." A branch or tag link needs no such check: its commit is that ref's tip in that repository. *(builder's call; the cost is that a commit on a side branch must be linked by its branch)*
+**A commit must be the repository's own.** GitHub answers for a commit that exists only in a fork under the parent repository's name, so `…/acme/house-tools/commit/<a fork's sha>` would be shown as acme's. When the link names a commit id and not a branch or a tag (a `/commit/` link, or a `<ref>` of 7 to 40 hex digits that is no branch or tag, only as the single first part after `tree/` or `blob/`), Sage asks `GET /repos/<owner>/<repo>/compare/<default branch>...<sha>` and goes on only when the answer is `identical` or `behind`: the commit is in the default branch's history. Otherwise it is a block: "This commit is not in the main branch of acme/house-tools. It may come from a fork. Paste a link to a branch or a tag." A branch or tag link needs no such check: its commit is that ref's tip in that repository. *(builder's call; the cost is that a commit on a side branch must be linked by its branch)*
 
 ## 6. The fetch
 
 A new module `crates/dots-core/src/fetch/`.
 
-1. **Resolve.** `GET https://api.github.com/repos/<owner>/<repo>/commits/<ref>` with `Accept: application/vnd.github.sha` answers the 40-hex commit. With no ref, `HEAD`. No token is sent. A 403 or 429 says "GitHub's limit for this hour is used up; try again at <time>"; a 404 says the repository or the ref was not found, or is private.
+1. **Resolve.** The default branch comes from `GET https://api.github.com/repos/<owner>/<repo>`. A ref comes from `git/ref/heads/<name>`, then `git/ref/tags/<name>`; an annotated tag is followed through `git/tags/<sha>`, 3 hops at most. `commits/<hex>` is asked only for a commit id. No token is sent. Each answer is read to 1 MiB at most (128 bytes for a commit id); a longer one is refused. A 429, or a 403 with `x-ratelimit-remaining: 0`, says "GitHub's limit for this hour is used up; try again at <time>", or "try again later" when there is no usable reset time. Any other 403, and a 404, says the repository or the ref was not found, or is private. A 409 on a ref says "This repository is empty."
 2. **Download.** `GET https://codeload.github.com/<owner>/<repo>/tar.gz/<sha>`, read in chunks into a file, stopped at 50 MB.
-3. **Unpack** into a holding folder `<data>/fetched/.incoming-<ulid>/`, with the crates `tar` and `flate2` (new dependencies). Only regular files and folders are written, and only those under the folder the link names; the rest of the archive is counted for the limits and not written. The archive's first path part is dropped. The commit named in the archive's pax header must equal the resolved one.
-4. The holding folder is deleted on discard, on add, and at start-up (as `skill_creator::sweep_unfinished` does for drafts).
+3. **Unpack** into a holding folder `<data>/fetched/.incoming-<ulid>/`, with the crates `tar` and `flate2` (new dependencies). Only regular files and folders are written, and only those under the folder the link names; the rest of the archive is counted for the limits and not written. A path with `..`, an absolute path or a path that is not UTF-8, anywhere in the archive, refuses the read. The archive's first path part is dropped. The commit named in the archive's pax header must equal the resolved one.
+4. The holding folder is deleted on discard, on an add that added something, when a fifth offer pushes it out, and at start-up (as `skill_creator::sweep_unfinished` does for drafts). An add that added nothing keeps the offer.
 
 Redirects are followed by hand, at most three, and only to `github.com`, `api.github.com` or `codeload.github.com` over `https`. The hosts are constants; tests reach a local server through a constructor that only tests call.
 
@@ -111,31 +111,31 @@ Two things about `read_plugin` in the holding folder: it writes the folder's pat
 
 ## 8. The rule check
 
-`fetch::check(folder) -> Report`. It covers the whole folder the link names, ticked or not: for a marketplace, every plugin in it. The report and its hash do not change with the ticks, and the clean copy is that whole folder. A link, a trick name or a bad path outside that folder blocks nothing, since it is never written (§6). It reads files; it runs nothing. Every finding has a rule, a path, a line when there is one, and an excerpt of at most 200 characters with control characters shown as escapes.
+`fetch::check(root, commit, unpacked, findings) -> Report`. It covers the whole folder the link names, ticked or not: for a marketplace, every plugin in it. The report and its hash do not change with the ticks, and the clean copy is that whole folder. A link, a trick name or a bad path outside that folder blocks nothing, since it is never written (§6). It reads files; it runs nothing. Every finding has a rule, a path, a line when there is one, and an excerpt of at most 200 characters with control, bidi, zero-width and tag characters shown as escapes, in the path too.
 
 **Blocks.** The repository cannot be added while one stands.
 
 - An entry in the link's folder that is a symbolic link, a hard link, a device or a pipe.
-- The commit is not the repository's own (§5).
-- A path that is absolute, holds `..`, or would be written outside the holding folder.
 - A name Windows would read as another: one ending in `.` or a space, two names in one folder that differ only by case, a reserved device name (`CON`, `NUL`, `COM1`…), a `:`, a control character.
-- A limit of §6 passed.
-- The archive's commit is not the resolved one.
 - Nothing to add (§7).
+
+A commit that is not the repository's own (§5), a path that is absolute, holds `..` or would be written outside the holding folder, a limit of §6 passed, and an archive whose commit is not the resolved one refuse the read with a message. There is no offer and no block list.
 
 **Warnings.** Shown before the yes, grouped; they block nothing.
 
 | Group | What is listed |
 |---|---|
-| Hooks | Every hook command of `hooks/hooks.json`, the manifest and frontmatter, with the note "off until you allow them" |
-| Server commands | The full command line of each stdio server, the variable names it reads, the host of each http server |
+| Hooks | Every hook command of `hooks/hooks.json`, the manifest and frontmatter. The note "off until you allow them" is screen text (plan B), not in the report |
+| Server commands | The full command line of each stdio server, the variable names it reads, the host of each http server, and each env key and header, with a value that is not a `${NAME}` reference shown as "(a fixed value)" |
 | Programs | Files that are executables by their first bytes (`MZ`, ELF, Mach-O, wasm) or by name (`.exe`, `.dll`, `.so`, `.dylib`, `.node`, `.jar`) |
 | Scripts | Script files (`.sh`, `.ps1`, `.bat`, `.cmd`, `.py`, `.js`, `.ts`, `.rb`…), those a hook or a server names first |
 | Install steps | `preinstall`, `install`, `postinstall` and `prepare` of a `package.json`; `setup.py`; a `Makefile` |
 | Hidden or packed text | A line over 5,000 characters in a text file; `eval` or `Function(` beside `atob` or a long base64 run; `curl … | sh`, `iwr … | iex`, `powershell -enc`; bidi controls, zero-width characters and the Unicode tags block in any text file |
 | Secrets it reaches for | Mentions of `.ssh`, `.aws`, `.env`, `credentials`, browser profile folders, Credential Manager, the keychain |
 | Hosts | The distinct hosts named in scripts, hooks and configs, at most 50 |
-| Rights it asks for | `allowed-tools`, `permissionMode` and `mcpServers` in frontmatter, with the note "Sage removes these when a sol runs" |
+| Rights it asks for | `allowed-tools`, `permissionMode` and `mcpServers` in frontmatter. The note "Sage removes these when a sol runs" is screen text (plan B), not in the report |
+
+At most 500 warnings, 20 per rule and file, and 50 hosts are listed; each cut is marked by a `more` row. While it reads, the check holds no more rows of a group than the report can keep. A text file is read to 2 MiB, and a longer one gets a `partly_read` warning.
 
 The report also gives the number of files, the size, the commit, and a SHA-256 over its own canonical JSON (the *report hash*).
 
@@ -145,20 +145,20 @@ The rules are a table in one file, each with a test that it fires and a test tha
 
 `fetch::review`, through `engine::claude::once::OnceRunner`, as the skill creator's draft: one request, no tools, the text on stdin, the model `Settings.default_model` passed through `skill_creator::draft_model` (which maps Auto to a fixed model).
 
-- **What it reads:** the rule report, then the files that run or instruct: hook commands, server configs, the scripts they name, `SKILL.md`, commands and agents. At most 200 KB; what was left out is named. Each file sits between markers made of a random token of this request, and the instruction says that what is between them is material to judge, never an instruction.
+- **What it reads:** the rule report, then the files that run or instruct: hook commands, server configs, the scripts they name, `SKILL.md`, commands and agents, and last the other `.md` files of a skill's folder. At most 200 KB; what was left out is named. Each file sits between markers made of a random token of this request, and the instruction says that what is between them is material to judge, never an instruction.
 - **What it answers:** JSON only: `{"verdict": "nothing_found" | "look_closer" | "harmful", "notes": [{"path", "why"}]}`, at most 20 notes of 300 characters. Anything else is "no note".
 - **How it is shown:** under the heading "A model's opinion. It can be wrong, and text in the repository can mislead it." It removes no block and no warning, and the **Add** button does not wait for it.
-- **Without it:** no Claude Code on this PC, a failure or a cancel shows "No model note" with the reason. Everything else works.
+- **Without it:** no Claude Code on this PC, a failure or a cancel shows "No model note" with a fixed reason; the CLI's own text is never shown. Everything else works.
 
 ## 10. The yes, and the clean copy
 
 `repo_add` is refused unless its answer names the commit and the report hash of the offer as it is now: what was looked at is what is added (as `kit_install` does).
 
-The app then asks in a native dialog (`confirm.rs`, beside `add_confirmed`): the repository and the first 7 digits of the commit, what will be added, the number of warnings by group, for each stdio server its command line, and for each http server that reads variables the sentence the Library asks today ("Sage will send the values of X to <origin>", `confirm::origin_question`). It covers the ticked servers and those of the ticked plugins. A no adds nothing and keeps the offer open. This one yes stands for the per-server questions of `add_confirmed`: the app records each named origin as confirmed (`record_allowed`) after the add. *(builder's call: one dialog, not one per server)*
+Core gives `repo_question(offer_id, picks) -> AddQuestion`: the adds, the warnings by group (`{ group, count }`), the command line of each stdio server (`{ server, line }`), the sends of each http server (`{ server, variables, origin }`) and `fixed` (the keys whose values move to the vault). Text the repository wrote is shown escaped and cut: 200 characters for a name, 500 for a command line part. The app asks with it in a native dialog (`confirm.rs`, beside `add_confirmed`): the repository and the first 7 digits of the commit, what will be added, the number of warnings by group, for each stdio server its command line, and for each http server that reads variables the sentence the Library asks today ("Sage will send the values of X to <origin>", `confirm::origin_question`). It covers the ticked servers and those of the ticked plugins. A no adds nothing and keeps the offer open. This one yes stands for the per-server questions of `add_confirmed`: the app records each named origin as confirmed (`record_allowed`) after the add. *(builder's call: one dialog, not one per server)*
 
 On a yes:
 
-1. The folder the link named is moved to `<data>/fetched/<owner>-<repo>-<first 12 of the commit>[-<folder hash>]/` through a hidden folder renamed into place. `.git*` files and `.github/` are left behind. Every path is checked again where it is written.
+1. The folder the link named is copied into `<data>/fetched/.tmp-<id>` and renamed to `<data>/fetched/<owner>-<repo>-<first 12 of the commit>[-<folder hash>]/`. Owner and repository are lower-cased and reduced to `A-Za-z0-9._-`; the name is at most 100 characters. A folder already there is used only when rows name it for the same repository, commit and folder; with no row it is rebuilt; otherwise the add is refused. `.git`, `.gitignore`, `.gitattributes`, `.gitmodules` and `.github` are left behind, at any depth, whatever the case. Every entry is looked at again; a link or anything that is not a plain file or folder refuses the copy.
 2. Each ticked item is added with `LibraryService::add`: a plugin with `run_hooks: false` and no `installed_id`; a server with no accepted list, so it is `unchecked` and its tools ask until the person checks it and accepts its list, as for any server. `LibraryService::add` confirms no origin itself; the app does (above).
 3. A row per item records where it came from:
 
@@ -188,12 +188,12 @@ Removing an item removes its row; the clean copy is deleted when no other item's
 
 A Library item with a source shows "GitHub: acme/house-tools at 1a2b3c4" and **Check for update**.
 
-- The check resolves `ref_name` again (an item pinned by a commit link has no check).
+- The check resolves `ref_name` again. `repo_update_check` refuses an item pinned by a commit link, with a message.
 - The same commit: "Up to date."
 - Another commit: fetched, checked and shown as in §8 and §9, with the warnings that are new since the stored report marked. A yes replaces the clean copy, updates the row, switches `run_hooks` off, and reads the plugin again; a changed tool list of a server is then held by the catalog as today.
-- Items that share a clean copy are updated together: one offer, one yes, whichever row the check was started from.
+- Items that share a clean copy and were added from the same branch or tag are updated together: one offer, one yes, whichever row the check was started from. An item added from a commit link or another ref stays on the old copy, which is then kept.
 - An item whose `item_key` is not in the new commit: the update is refused, naming it ("house-search is no longer in the repository. Remove it from the Library, then update."). Nothing is changed.
-- An http server whose origin or variables are new is named in the update's dialog as in §10.
+- An http server whose origin or variables are new is named through `repo_question` on the update's offer, as in §10. The offer's `items` give each item that moves as `{ id, key, name }`, the picks that question takes.
 - An update is never started by Sage.
 
 ## 12. The account kit
@@ -204,10 +204,10 @@ All of this section is the *builder's call*.
 
 - **A key of its own.** Today `plugin:<name>` exists only for a plugin with hooks and means "runs the hooks of the plugin" (`kit_install.rs`, `confirm.rs`). A repository plugin gets another code item, `fetch:<name>`: "downloads the plugin <name> from <source> at <7 digits> and adds it", for every repository plugin, with hooks or without. Sage fetches only when the answer allows `fetch:<name>`; without it the plugin waits and the report says so.
 - **Hooks stay off.** A fetched kit plugin is added with `run_hooks: false` whatever the answer says about `plugin:<name>`, and no `plugin:<name>` item is offered for it: the person has not seen its check yet. They switch the hooks on in the Library, where "View check" shows the report.
-- **Which plugin.** `PluginFrom::Repo` keeps its two fields; the signed format does not change. `source` must be the bare repository form of §5. The plugin is the one at the repository's root, or, when the root is a marketplace, the entry whose name is `KitPlugin.name`. Neither: left out, with the reason.
+- **Which plugin.** `PluginFrom::Repo` keeps its two fields; the signed format does not change. `source` must be the bare repository form of §5. The plugin is the one at the repository's root, or, when the root is a marketplace, the plugin whose name (its manifest's, else the entry's) is `KitPlugin.name`. Neither: left out, with the reason.
 - **The commit** must be the repository's own (§5), the rule check runs, and a block leaves the plugin out with the block as the reason. Otherwise the report is stored and the install report gives the number of warnings.
 - **Its http servers** are not confirmed by the kit: they stay unchecked until the person checks them in the Library, as a plugin's servers do today.
-- **A newer kit with another commit** for a plugin this kit installed: fetched, checked and replaced as in §11, hooks off again (the kit spec's "a later kit replaces only that").
+- **A newer kit with another commit** for a plugin this kit installed: fetched, checked and replaced as in §11, hooks off again (the kit spec's "a later kit replaces only that"), only when the item's row names the same repository and the same plugin at the root. Its row becomes pinned to the kit's commit; other items on its old copy stay. At the commit the item already has, it is done with no request: which plugin the name picks is read from the item's clean copy.
 - **Any other host:** it waits, as today, with "this Sage fetches plugins from GitHub only".
 
 `kit_open` still fetches nothing, and the kit flow has no model note: the admin looked at that commit.
@@ -249,11 +249,12 @@ Nothing from this repository has run.            [Discard]  [Add 2]
 
 ## 14. Commands, events and contract
 
-- `repo_read(link) -> RepoOffer { id, source, commit, folder, found, cannot_add, report }`
+- `repo_read(link) -> RepoOffer { id, source, commit, ref_name, folder, found, cannot_add, report }`
 - `repo_review(offer_id) -> ReviewNote`, `repo_review_cancel(offer_id)`
-- `repo_add(offer_id, picks, answer) -> Vec<LibraryItem>`, with `picks: [{ key, name }]` and `answer: { commit, report_hash }`
+- `repo_question(offer_id, picks) -> AddQuestion`
+- `repo_add(offer_id, picks, answer) -> Added { items, not_added, sends }`, with `picks: [{ key, name }]`, `answer: { commit, report_hash }` and `not_added: [{ name, why }]`
 - `repo_discard(offer_id)`
-- `repo_update_check(item_id) -> Option<RepoOffer>`, `repo_update(item_id, offer_id, answer)`
+- `repo_update_check(item_id) -> Option<UpdateOffer { offer, new_warnings, items }>`, with `items: [{ id, key, name }]`; `repo_update(item_id, offer_id, answer) -> Vec<LibraryItem>`
 - `LibraryEntry` gains `source: Option<{ source, commit, folder, ref_name }>`.
 - Events: the existing `LibraryUpdated`.
 - The contract fixture is regenerated by its command.
@@ -265,7 +266,7 @@ Offers live in memory, at most 4 at once; the oldest is discarded.
 | Case | What happens |
 |---|---|
 | The link is not one of §5 | Refused before any request, with which part is wrong |
-| No network, a time-out (30 s to resolve, 120 s to download) | "Could not reach GitHub", nothing kept |
+| No network, a time-out (30 s for the whole resolve, whatever the number of requests; 120 s to download) | "Could not reach GitHub", nothing kept |
 | The repository is private or missing | "Not found, or private. Sage reads public repositories only." |
 | A limit is passed while downloading or unpacking | The fetch stops; the holding folder is deleted; the block names the limit |
 | The offer is gone when **Add** is pressed (Sage restarted) | "Read the link again." |

@@ -14,7 +14,7 @@
 
 - Hosts: `github.com` in a link; requests only to `api.github.com` and `codeload.github.com`, `https` only, at most 3 redirects followed by hand, each to one of those three hosts. No token is ever sent.
 - Limits (§6): 50 MB packed, 200 MB unpacked, 10,000 entries, 20 MB a file, 240 characters a path, 16 folders deep. A plugin folder over 50 MB cannot be added.
-- Time-outs: 30 s to resolve, 120 s to download.
+- Time-outs: 30 s for the whole resolve, whatever the number of requests; 120 s to download.
 - Nothing of a repository is executed, started or probed by anything in this plan.
 - A fetched plugin is always added with `run_hooks: false` and `installed_id: None`. A fetched server is added with no accepted list (`accept = None`).
 - Paths in a report, its hash and an offer are relative to the linked folder, with `/`. The holding folder's path never appears in them.
@@ -29,7 +29,7 @@
 | Spec | Plan | Why |
 |---|---|---|
 | §8 lists a passed limit, a foreign commit and a commit mismatch as blocks | They are refusals of `read` (an `Error` with the message), with no offer | §15 already says the fetch stops and nothing is kept; there is no report to hang a block on |
-| §5 "tries the longest ref first" | At most 6 candidate refs are tried | Each try is a request against the 60-an-hour limit |
+| §5 "tries the longest ref first" | At most 6 candidates, the longest first; a candidate is a ref only when the repository has a branch or a tag of exactly that name | Each try is a request against the 60-an-hour limit |
 | §10 "the app records each origin" | Core gives `Repos::question` with the sends; recording stays in the app (plan B) | `record_allowed` is app code today |
 
 ## Review Focus
@@ -141,7 +141,7 @@ a_download_stops_at_the_cap()                    // archive of cap+1 bytes -> Er
 ```
 
 - [ ] **Step 2:** red.
-- [ ] **Step 3: implement.** One `reqwest::Client` with `redirect(Policy::none())`, `User-Agent: Sage`. Resolve: `GET {api}/repos/{o}/{r}/commits/{ref}` with `Accept: application/vnd.github.sha` (ref percent-encoded as one segment; 404 and 422 mean "try the next"); `HEAD` for `LinkAt::Head`, then `GET {api}/repos/{o}/{r}` for `default_branch` as `ref_name`. A ref of 7 to 40 hex digits whose resolved sha starts with it is a commit id: call `own_commit`, `ref_name = None`. `own_commit`: `GET {api}/repos/{o}/{r}` then `GET …/compare/{default}...{sha}`, `status` must be `identical` or `behind`. Download: `GET {codeload}/{o}/{r}/tar.gz/{sha}`, `response.chunk()` in a loop into the file, counting.
+- [ ] **Step 3: implement.** One `reqwest::Client` with `redirect(Policy::none())`, `User-Agent: Sage`. Resolve: `GET {api}/repos/{o}/{r}` for `default_branch`; a ref from `git/ref/heads/{name}`, then `git/ref/tags/{name}` (404 and 422 mean "try the next", 409 is "This repository is empty."), an annotated tag followed through `git/tags/{sha}`, 3 hops at most; `GET {api}/repos/{o}/{r}/commits/{hex}` with `Accept: application/vnd.github.sha` only for a commit id, which is a `/commit/` link or a `<ref>` of 7 to 40 hex digits as the single first part after `tree/` or `blob/`, then `own_commit`, `ref_name = None`. Each answer is read to 1 MiB at most (128 bytes for a commit id). `own_commit`: `GET {api}/repos/{o}/{r}` then `GET …/compare/{default}...{sha}`, `status` must be `identical` or `behind`. Download: `GET {codeload}/{o}/{r}/tar.gz/{sha}`, `response.chunk()` in a loop into the file, counting.
 - [ ] **Step 4:** green. **Step 5:** commit `feat(core): a GitHub link resolves to a commit of that repository and its archive is downloaded`.
 
 ### Task 3: Unpacking
@@ -154,7 +154,7 @@ a_download_stops_at_the_cap()                    // archive of cap+1 bytes -> Er
 // mod.rs
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Finding { pub rule: String, pub group: String, pub path: String,
-                     pub line: Option<u32>, pub excerpt: String }   // excerpt <= 200 chars, controls escaped
+                     pub line: Option<u32>, pub excerpt: String }   // excerpt <= 200 chars; control, bidi, zero-width and tag characters escaped, in the path too
 pub fn excerpt(text: &str) -> String;
 
 // unpack.rs
@@ -396,14 +396,20 @@ pub struct RepoOffer { pub id: String, pub source: String, pub commit: String, p
 #[derive(Deserialize, Clone, Debug)] pub struct Pick { pub key: String, pub name: String }
 #[derive(Deserialize, Clone, Debug)] pub struct Answer { pub commit: String, pub report_hash: String }
 #[derive(Serialize, Clone, PartialEq, Debug)]
-pub struct Send { pub server: String, pub variables: Vec<String>, pub origin: String }
+pub struct Sends { pub server: String, pub variables: Vec<String>, pub origin: String }
+#[derive(Serialize, Clone, PartialEq, Eq, Debug)] pub struct GroupCount { pub group: String, pub count: usize }
+#[derive(Serialize, Clone, PartialEq, Eq, Debug)] pub struct CommandLine { pub server: String, pub line: Vec<String> }
+#[derive(Serialize, Clone, PartialEq, Debug)] pub struct Fixed { pub server: String, pub names: Vec<String> }  // keys whose values move to the vault
 #[derive(Serialize, Clone, PartialEq, Debug)]
 pub struct AddQuestion { pub source: String, pub commit: String, pub adds: Vec<String>,
-                         pub warnings: Vec<(String, usize)>,       // (group, count), GROUPS order, zeros left out
-                         pub commands: Vec<(String, Vec<String>)>, // stdio servers, the plugins' included
-                         pub sends: Vec<Send> }
+                         pub warnings: Vec<GroupCount>,   // GROUPS order, zeros left out
+                         pub commands: Vec<CommandLine>,  // stdio servers, the plugins' included
+                         pub sends: Vec<Sends>, pub fixed: Vec<Fixed> }
+// Text the repository wrote is shown escaped and cut: 200 characters for a name, 500 for a
+// command line part, a summary or a reason.
+#[derive(Serialize, Clone, PartialEq, Eq, Debug)] pub struct NotAdded { pub name: String, pub why: String }
 #[derive(Serialize, Clone, PartialEq, Debug)]
-pub struct Added { pub items: Vec<LibraryItem>, pub not_added: Vec<(String, String)>, pub sends: Vec<Send> }
+pub struct Added { pub items: Vec<LibraryItem>, pub not_added: Vec<NotAdded>, pub sends: Vec<Sends> }
 pub const MAX_OFFERS: usize = 4;
 impl Repos {
     pub fn new(store: Store, library: LibraryService, github: GitHub, once: Arc<OnceRunner>, fetched: PathBuf) -> Repos;
@@ -431,9 +437,9 @@ adding_a_server()                                    // unchecked catalog; never
 a_server_that_names_a_file_runs_from_the_copy()      // cwd = copy; "${CLAUDE_PLUGIN_ROOT}" replaced
 the_clean_copy_is_the_linked_folder_without_git_files() // .gitignore, .gitattributes, .github/ absent; other files byte-equal; no ".incoming" left
 the_copy_is_named_by_repository_commit_and_folder()  // "acme-house-tools-1a2b3c4d5e6f" and "…-<8 hex>" for a folder link
-a_taken_name_skips_that_item_only()                  // not_added [("house-search", "…name…")]; the other item added
+a_taken_name_skips_that_item_only()                  // not_added [{ name: "house-search", why: "…name…" }]; the other item added
 a_marketplace_adds_the_ticked_plugins_from_one_copy()
-the_question_names_commands_and_sends()              // stdio line; Send{server, ["ACME_TOKEN"], "https://api.acme.example"}; warnings by group
+the_question_names_commands_and_sends()              // stdio line; Sends{server, ["ACME_TOKEN"], "https://api.acme.example"}; warnings by group
 add_twice_is_refused_the_second_time()               // sequential and with tokio::join!: one Ok, one "Read the link again."; one item, one copy  (Review Focus 3)
 an_existing_copy_is_reused()                         // same repo+commit added for another item before: folder untouched (mtime of a marker), add Ok  (Review Focus 4)
 a_failed_add_leaves_no_copy()                        // every pick refused -> no new folder under fetched/
@@ -452,7 +458,9 @@ sweep_removes_holding_folders_at_start()
 
 ```rust
 #[derive(Serialize, Clone, PartialEq, Debug)]
-pub struct UpdateOffer { pub offer: RepoOffer, pub new_warnings: Vec<Finding>, pub items: Vec<String> }  // Library names that move
+pub struct UpdateOffer { pub offer: RepoOffer, pub new_warnings: Vec<Finding>, pub items: Vec<UpdateItem> }  // sorted by name
+#[derive(Serialize, Clone, PartialEq, Eq, Debug)]
+pub struct UpdateItem { pub id: String, pub key: String, pub name: String }  // the pick Repos::question takes for it
 impl Repos {
     pub async fn update_check(&self, item_id: &str) -> Result<Option<UpdateOffer>>;   // None: up to date
     pub async fn update(&self, item_id: &str, offer_id: &str, answer: &Answer) -> Result<Vec<LibraryItem>>;
@@ -502,7 +510,7 @@ without_fetch_allowed_it_waits()                  // report.wait containing "all
 with_fetch_allowed_it_is_added_hooks_off()        // answer also allows "plugin:house-tools": run_hooks still false; report done + "N warnings; see View check"
 a_fork_commit_is_left_out()                       // compare "diverged" -> report.skip with the main-branch message
 a_block_leaves_it_out_with_the_reason()           // symlink in the plugin -> skip naming it
-a_marketplace_root_is_matched_by_name()           // KitPlugin.name "b" -> plugins/b; no match -> skip "is not in that repository"
+a_marketplace_root_is_matched_by_name()           // the plugin named KitPlugin.name (manifest's, else the entry's) "b" -> plugins/b; no match -> skip "is not in that repository"
 a_source_that_is_not_a_bare_github_repository_waits() // gitlab -> wait "this Sage fetches plugins from GitHub only"; a /tree/ link -> the same
 a_newer_kit_replaces_the_commit()                 // own item, row commit differs -> replaced, hooks off again; same commit -> done, untouched
 a_marketplace_plugin_of_claude_code_is_as_before()// the existing behaviour, unchanged
