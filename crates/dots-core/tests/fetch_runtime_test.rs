@@ -126,7 +126,7 @@ async fn the_runtime_reads_and_adds_through_its_library() {
     assert_eq!(added.items.len(), 1);
     let id = added.items[0].id.clone();
     let seen = library_updates(&mut rx).await;
-    assert!(seen.contains(&id), "{seen:?}");
+    assert_eq!(seen, vec![id.clone()], "one event per changed item");
     // The item is in the runtime's Library, its copy is under the data folder and no holding
     // folder is left.
     assert!(rt
@@ -227,7 +227,7 @@ async fn an_update_through_the_runtime_publishes_library_updated() {
         .unwrap();
     assert_eq!(items.len(), 1);
     let seen = library_updates(&mut rx).await;
-    assert!(seen.contains(&id), "{seen:?}");
+    assert_eq!(seen, vec![id.clone()], "one event per changed item");
     rt.shutdown();
 }
 

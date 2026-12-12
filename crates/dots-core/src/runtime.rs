@@ -2064,20 +2064,14 @@ impl Runtime {
         self.repos.question(offer_id, picks)
     }
 
-    /// Adds `picks` to the Library after the yes, and tells the screens each item changed.
+    /// Adds `picks` to the Library after the yes. The Library publishes each change itself.
     pub async fn repo_add(
         &self,
         offer_id: &str,
         picks: &[crate::fetch::Pick],
         answer: &crate::fetch::Answer,
     ) -> Result<crate::fetch::Added> {
-        let added = self.repos.add(offer_id, picks, answer).await?;
-        for item in &added.items {
-            let _ = self.bus.send(RuntimeEvent::LibraryUpdated {
-                item_id: item.id.clone(),
-            });
-        }
-        Ok(added)
+        self.repos.add(offer_id, picks, answer).await
     }
 
     /// Lets go of an offer and its holding folder.
@@ -2093,25 +2087,15 @@ impl Runtime {
         self.repos.update_check(item_id).await
     }
 
-    /// Moves the item, and every item on its copy, to the offered commit. A partial failure
-    /// cannot be told apart from another error by its type and has moved some items, so the
-    /// screens are told after every outcome, the item asked about and every item moved.
+    /// Moves the item, and every item on its copy, to the offered commit. The Library
+    /// publishes each change itself, also those of a partial failure.
     pub async fn repo_update(
         &self,
         item_id: &str,
         offer_id: &str,
         answer: &crate::fetch::Answer,
     ) -> Result<Vec<crate::library::LibraryItem>> {
-        let result = self.repos.update(item_id, offer_id, answer).await;
-        let mut ids = vec![item_id.to_string()];
-        if let Ok(items) = &result {
-            ids.extend(items.iter().map(|i| i.id.clone()));
-        }
-        ids.dedup();
-        for item_id in ids {
-            let _ = self.bus.send(RuntimeEvent::LibraryUpdated { item_id });
-        }
-        result
+        self.repos.update(item_id, offer_id, answer).await
     }
 
     /// The installed apps (app library spec).
