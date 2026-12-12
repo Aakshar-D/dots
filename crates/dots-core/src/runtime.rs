@@ -3063,27 +3063,23 @@ impl Runtime {
                         );
                         continue;
                     }
-                    // An item of that name is replaced only when it came from GitHub; whether
-                    // it came from this repository is for `add_pinned` to say.
+                    // Only a plugin this kit installed is replaced; whatever else has the name
+                    // is the person's own and is left as it is, with no request made.
                     let existing = self
                         .store
                         .find_library_item(LibraryKind::Plugin, name)
                         .await?;
                     let replace = match existing {
-                        Some(item) => match self.store.library_source(&item.id).await? {
-                            Some(_) => Some(item.id),
-                            None => {
-                                report.skip(
-                                    "plugin",
-                                    name,
-                                    format!(
-                                        "{name} is already in the Library and was not added \
-                                         from GitHub"
-                                    ),
-                                );
-                                continue;
-                            }
-                        },
+                        Some(item)
+                            if mine(&items, "plugin", name).as_deref()
+                                == Some(item.id.as_str()) =>
+                        {
+                            Some(item.id)
+                        }
+                        Some(_) => {
+                            report.skip("plugin", name, TAKEN);
+                            continue;
+                        }
                         None => None,
                     };
                     match self
@@ -3092,6 +3088,10 @@ impl Runtime {
                         .await
                     {
                         Ok(pinned) => {
+                            let hooks_off = matches!(
+                                &pinned.item.config,
+                                LibraryConfig::Plugin(config) if !config.run_hooks
+                            );
                             if replace.is_none() {
                                 items.push(KitItem {
                                     kind: "plugin".into(),
@@ -3104,7 +3104,7 @@ impl Runtime {
                                 1 => "1 warning; see View check".to_string(),
                                 n => format!("{n} warnings; see View check"),
                             };
-                            if plugin.hooks {
+                            if plugin.hooks && hooks_off {
                                 why.push_str(
                                     ". Its hooks are off; switch them on in the Library after \
                                      you have read the check",

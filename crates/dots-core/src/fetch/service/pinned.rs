@@ -107,20 +107,22 @@ impl Repos {
         holding: &Path,
     ) -> Result<Pinned> {
         let source = link.source();
-        // Before any request: the item must be one this repository gave, and at its own commit
-        // there is nothing to fetch.
+        // Before any request: the item must be one this repository gave. That it is the plugin
+        // that is picked now is known only once the repository has been read.
         if let Some(id) = replace {
-            let (item, row) = self.replaceable(id, &source, name).await?;
-            if row.commit == commit {
-                return Ok(Pinned {
-                    item,
-                    warnings: warnings_of(&row.report),
-                });
-            }
+            self.replaceable(id, &source, name, None).await?;
         }
         self.github
             .own_commit(&link.owner, &link.repo, commit)
-            .await?;
+            .await
+            .map_err(|e| match e {
+                // The link's advice means nothing in a kit.
+                Error::Invalid(m) => Error::Invalid(m.replace(
+                    "Paste a link to a branch or a tag.",
+                    "Ask who made the kit for a commit on the main branch.",
+                )),
+                other => other,
+            })?;
         tokio::fs::create_dir_all(&self.fetched).await?;
         let at = Resolved {
             owner: link.owner.clone(),
@@ -179,12 +181,14 @@ impl Repos {
         Ok(Pinned { item, warnings })
     }
 
-    /// The item `id` and its row when it is a plugin added from `source` (whatever the case).
+    /// The item `id` and its row when it is a plugin added from `source` (whatever the case) and,
+    /// when `key` is given, is what `key` names in the repository.
     async fn replaceable(
         &self,
         id: &str,
         source: &str,
         name: &str,
+        key: Option<&str>,
     ) -> Result<(LibraryItem, ItemSource)> {
         let not_from = || {
             Error::Invalid(format!(
@@ -196,6 +200,12 @@ impl Repos {
         let plugin = matches!(item.config, LibraryConfig::Plugin(_));
         if !plugin || !row.source.eq_ignore_ascii_case(source) {
             return Err(not_from());
+        }
+        // It must be the plugin that is picked now, not another one of the repository.
+        if key.is_some_and(|key| row.item_key != key) {
+            return Err(Error::Invalid(format!(
+                "{name} in the Library is another plugin of that repository"
+            )));
         }
         Ok((item, row))
     }
@@ -242,7 +252,9 @@ impl Repos {
         report_json: &str,
     ) -> Result<(LibraryItem, Option<(String, LibraryItem)>, usize)> {
         // Looked at again: it may have moved since the first look.
-        let (item, row) = self.replaceable(id, &offer.source, name).await?;
+        let (item, row) = self
+            .replaceable(id, &offer.source, name, Some(&found.key))
+            .await?;
         if row.commit == offer.commit {
             let warnings = warnings_of(&row.report);
             return Ok((item, None, warnings));

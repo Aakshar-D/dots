@@ -1082,7 +1082,7 @@ async fn a_kit_cannot_replace_an_item_from_elsewhere() {
     assert!(
         report.skipped[0]
             .why
-            .contains("house-tools is already in the Library and was not added from GitHub"),
+            .contains("you already have one of that name; yours was left as it is"),
         "{}",
         report.skipped[0].why
     );
@@ -1129,7 +1129,7 @@ async fn a_kit_cannot_replace_an_item_from_elsewhere() {
     assert!(
         report.skipped[0]
             .why
-            .contains("was not added from that repository"),
+            .contains("you already have one of that name; yours was left as it is"),
         "{}",
         report.skipped[0].why
     );
@@ -1187,4 +1187,152 @@ async fn a_marketplace_plugin_of_claude_code_is_as_before() {
         "install code-review from the claude-plugins-official marketplace in Claude Code"
     ));
     assert!(fake.requests().is_empty());
+}
+
+#[tokio::test]
+async fn a_plugin_the_person_added_from_the_same_repository_is_not_replaced() {
+    let dir = dirs();
+    let (admin_rt, mut picks) =
+        repo_admin(dir.path(), "admin", "house-tools", HOUSE, SHA, false).await;
+    picks.plugins[0].repo.as_mut().unwrap().commit = SHA2.to_string();
+    let path = save(&admin_rt, &picks, dir.path(), "kit").await;
+    let fake = FakeGitHub::start().await;
+    serve(&fake, SHA2, &root_plugin(false), "identical");
+    let rt = start_on(dir.path(), "member", &fake).await;
+    // Added by a link to the branch, hooks switched on, not by any kit.
+    let folder = dir.path().join("by-link");
+    write(&folder, "skills/x/SKILL.md", SKILL_MD);
+    let item = rt
+        .library()
+        .add(
+            "house-tools",
+            LibraryConfig::Plugin(PluginConfig {
+                path: folder.to_string_lossy().into_owned(),
+                installed_id: None,
+                run_hooks: true,
+            }),
+            None,
+        )
+        .await
+        .unwrap();
+    rt.store()
+        .put_library_source(&dots_core::store::ItemSource {
+            item_id: item.id.clone(),
+            source: HOUSE.into(),
+            item_key: "plugin:".into(),
+            commit: SHA.into(),
+            folder: String::new(),
+            ref_name: Some("main".into()),
+            copy_path: folder.to_string_lossy().into_owned(),
+            report: "{}".into(),
+            added_at: "2026-12-11T00:00:00Z".into(),
+        })
+        .await
+        .unwrap();
+    let row = rt.store().library_source(&item.id).await.unwrap();
+    let report = rt
+        .kit_install(&path, yes(&rt, &path, true, &["fetch:house-tools"]).await)
+        .await
+        .unwrap();
+    assert_eq!(names(&report.skipped), [("plugin", "house-tools")]);
+    assert!(report.skipped[0]
+        .why
+        .contains("you already have one of that name"));
+    assert_eq!(plugin_item(&rt, "house-tools").await.unwrap(), item);
+    assert_eq!(rt.store().library_source(&item.id).await.unwrap(), row);
+    assert!(folder.is_dir());
+    assert!(fake.requests().is_empty(), "{:?}", fake.requests());
+}
+
+#[tokio::test]
+async fn a_kit_does_not_swap_its_plugin_for_another_of_the_same_repository() {
+    let dir = dirs();
+    let (admin_rt, mut picks) = repo_admin(dir.path(), "admin", "a", HOUSE, SHA, false).await;
+    let path1 = save(&admin_rt, &picks, dir.path(), "kit1").await;
+    let fake = FakeGitHub::start().await;
+    serve(&fake, SHA, &market(), "identical");
+    serve(&fake, SHA2, &market(), "identical");
+    let rt = start_on(dir.path(), "member", &fake).await;
+    let allow = ["fetch:a"];
+    let report = rt
+        .kit_install(&path1, yes(&rt, &path1, true, &allow).await)
+        .await
+        .unwrap();
+    assert_eq!(names(&report.installed), [("plugin", "a")]);
+    let item = plugin_item(&rt, "a").await.unwrap();
+    // Its row now says it is the other plugin of the marketplace.
+    let mut row = rt.store().library_source(&item.id).await.unwrap().unwrap();
+    row.item_key = "plugin:plugins/b".into();
+    rt.store().put_library_source(&row).await.unwrap();
+
+    // The same commit: not "done".
+    let report = rt
+        .kit_install(&path1, yes(&rt, &path1, false, &allow).await)
+        .await
+        .unwrap();
+    assert!(report.installed.is_empty(), "{report:?}");
+    assert_eq!(names(&report.skipped), [("plugin", "a")]);
+    assert!(
+        report.skipped[0]
+            .why
+            .contains("a in the Library is another plugin of that repository"),
+        "{}",
+        report.skipped[0].why
+    );
+    // Another commit.
+    picks.plugins[0].repo.as_mut().unwrap().commit = SHA2.to_string();
+    let path2 = save(&admin_rt, &picks, dir.path(), "kit2").await;
+    let report = rt
+        .kit_install(&path2, yes(&rt, &path2, false, &allow).await)
+        .await
+        .unwrap();
+    assert_eq!(names(&report.skipped), [("plugin", "a")]);
+    assert!(report.skipped[0]
+        .why
+        .contains("is another plugin of that repository"));
+    assert_eq!(plugin_item(&rt, "a").await.unwrap(), item);
+    assert_eq!(
+        rt.store().library_source(&item.id).await.unwrap().unwrap(),
+        row
+    );
+}
+
+#[tokio::test]
+async fn a_report_does_not_say_hooks_are_off_when_the_person_switched_them_on() {
+    let dir = dirs();
+    let (admin_rt, picks) = repo_admin(dir.path(), "admin", "house-tools", HOUSE, SHA, true).await;
+    let path = save(&admin_rt, &picks, dir.path(), "kit").await;
+    let fake = FakeGitHub::start().await;
+    serve(&fake, SHA, &root_plugin(true), "identical");
+    let rt = start_on(dir.path(), "member", &fake).await;
+    let allow = ["fetch:house-tools"];
+    let report = rt
+        .kit_install(&path, yes(&rt, &path, true, &allow).await)
+        .await
+        .unwrap();
+    assert!(report.installed[0].why.contains("Its hooks are off"));
+    let item = plugin_item(&rt, "house-tools").await.unwrap();
+    let LibraryConfig::Plugin(config) = &item.config else {
+        panic!("a plugin")
+    };
+    rt.library()
+        .update(
+            &item.id,
+            LibraryConfig::Plugin(PluginConfig {
+                run_hooks: true,
+                ..config.clone()
+            }),
+        )
+        .await
+        .unwrap();
+    let report = rt
+        .kit_install(&path, yes(&rt, &path, false, &allow).await)
+        .await
+        .unwrap();
+    assert_eq!(names(&report.installed), [("plugin", "house-tools")]);
+    assert!(
+        !report.installed[0].why.contains("hooks are off"),
+        "{}",
+        report.installed[0].why
+    );
 }

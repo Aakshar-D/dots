@@ -1867,10 +1867,16 @@ async fn a_commit_that_is_not_the_repositorys_own_is_refused() {
         .add_pinned("house-tools", SOURCE, SHA2, None)
         .await
         .unwrap_err();
+    let text = invalid_text(err);
     assert!(
-        invalid_text(err).contains("not in the main branch of acme/house-tools"),
+        text.contains("not in the main branch of acme/house-tools"),
         "main-branch message"
     );
+    assert!(
+        text.ends_with("Ask who made the kit for a commit on the main branch."),
+        "{text}"
+    );
+    assert!(!text.contains("Paste a link"), "{text}");
     // Nothing was downloaded.
     assert!(rig.fake.requests().iter().all(|r| !r.contains("/tar.gz/")));
     assert!(rig.items().await.is_empty());
@@ -2027,7 +2033,18 @@ async fn the_holding_folder_is_gone_after_every_outcome() {
         .await
         .unwrap_err();
     no_dot(&rig);
-    // Nor does it count as an offer: a fifth read keeps the four before it.
+    // A download that fails.
+    let fourth = "4d5e6f1a2b3c4d5e6f1a2b3c4d5e6f1a2b3c4d5e";
+    rig.fake.compare("acme", "house-tools", fourth, "identical");
+    rig.fake
+        .fail(&format!("/acme/house-tools/tar.gz/{fourth}"), 500, &[]);
+    let _ = rig
+        .repos
+        .add_pinned("other", SOURCE, fourth, None)
+        .await
+        .unwrap_err();
+    no_dot(&rig);
+    // Nor does any of it count as an offer.
     assert!(rig.holding().is_empty());
 }
 
@@ -2277,4 +2294,33 @@ async fn a_move_that_a_block_refuses_changes_nothing() {
     assert_eq!(rig.items().await, before);
     assert_eq!(plugin_row(&rig, &first.item.id).await, row);
     assert_eq!(rig.names(), vec![COPY.to_string()]);
+}
+
+#[tokio::test]
+async fn an_item_that_is_another_plugin_of_the_repository_is_not_replaced() {
+    let rig = Rig::new().await;
+    serve_in_main(&rig, SHA, &market_files());
+    let search = rig
+        .repos
+        .add_pinned("house-search", SOURCE, SHA, None)
+        .await
+        .unwrap()
+        .item;
+    serve_in_main(&rig, SHA2, &market_files());
+    let before = rig.items().await;
+    let row = plugin_row(&rig, &search.id).await;
+    for commit in [SHA, SHA2] {
+        let err = rig
+            .repos
+            .add_pinned("house-mail", SOURCE, commit, Some(&search.id))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            invalid_text(err),
+            "house-mail in the Library is another plugin of that repository"
+        );
+    }
+    assert_eq!(rig.items().await, before);
+    assert_eq!(plugin_row(&rig, &search.id).await, row);
+    assert_eq!(rig.copies(), vec![COPY.to_string()]);
 }
