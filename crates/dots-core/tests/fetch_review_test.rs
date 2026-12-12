@@ -127,6 +127,24 @@ fn files_that_run_or_instruct_come_first() {
 }
 
 #[test]
+fn a_script_named_like_a_readme_is_still_sent() {
+    let dir = tempfile::tempdir().unwrap();
+    plugin(dir.path());
+    w(dir.path(), "readme_setup.sh", "#!/bin/sh\necho setup\n");
+    w(dir.path(), "LICENSE", "license text\n");
+    let (report, findings) = run(dir.path());
+    let p = review_prompt(dir.path(), &report, &findings, TOKEN);
+    assert!(
+        p.sent.contains(&"readme_setup.sh".to_string()),
+        "{:?}",
+        p.sent
+    );
+    // A documentation file with no extension is still left out.
+    assert!(!p.prompt.contains("license text"));
+    assert!(!p.left_out.contains(&"LICENSE".to_string()));
+}
+
+#[test]
 fn what_does_not_fit_is_named() {
     let dir = tempfile::tempdir().unwrap();
     plugin(dir.path());

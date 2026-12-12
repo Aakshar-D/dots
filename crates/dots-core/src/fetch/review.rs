@@ -161,10 +161,13 @@ fn group_of(
         Some(6)
     } else if is_md && dir_has("agents") {
         Some(7)
-    } else if ["readme", "license", "licence", "changelog"]
-        .iter()
-        .any(|doc| name.starts_with(doc))
+    } else if is_md
+        && ["readme", "license", "licence", "changelog"]
+            .iter()
+            .any(|doc| name.starts_with(doc))
     {
+        // Only Markdown is passed over by its name. A `readme_setup.sh` is a script; a `LICENSE`
+        // or `LICENSE.txt` is looked into as any other file is, and plain text is left out.
         None
     } else if is_md {
         in_skill(rel, skill_dirs).then_some(10)
