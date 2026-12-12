@@ -8,7 +8,7 @@ use serde::Serialize;
 
 use super::{Offer, Pick};
 use crate::fetch::found::{Found, FoundKind, ServerFiles};
-use crate::fetch::GROUPS;
+use crate::fetch::{show, GROUPS, NAME_SHOWN, TEXT_SHOWN};
 use crate::kit::plugin::read_plugin;
 use crate::library::{http_origin, LibraryKind, McpServerConfig};
 use crate::vault::literals::hidden;
@@ -60,41 +60,47 @@ fn fixed_names(config: &McpServerConfig, root: &str) -> Vec<String> {
     let (McpServerConfig::Stdio { env: map, .. } | McpServerConfig::Http { headers: map, .. }) =
         config;
     map.iter()
-        .filter(|(name, value)| hidden(name, &shown(value, root)))
-        .map(|(name, _)| name.clone())
+        .filter(|(name, value)| hidden(name, &rooted(value, root)))
+        .map(|(name, _)| show(name, NAME_SHOWN))
         .collect()
 }
 
 /// Where `config` sends what it reads: the variable names it holds and the origin of its
 /// address (`scheme://host[:port]`). An address that is only known once its variables are read
-/// says so. `None` for a stdio server.
+/// says so. `None` for a stdio server. Names and the origin are shown as a repository's text
+/// is: escaped and cut.
 pub(super) fn send_of(server: &str, config: &McpServerConfig) -> Option<Send> {
     let McpServerConfig::Http { url, .. } = config else {
         return None;
     };
     let origin = match http_origin(url, &|_| None) {
-        Ok(origin) => origin.ascii,
+        Ok(origin) => show(&origin.ascii, TEXT_SHOWN),
         Err(_) => "an address its variables decide".to_string(),
     };
     Some(Send {
-        server: server.to_string(),
-        variables: config.variables(),
+        server: show(server, NAME_SHOWN),
+        variables: config
+            .variables()
+            .iter()
+            .map(|v| show(v, NAME_SHOWN))
+            .collect(),
         origin,
     })
 }
 
 /// `text` with the folder `root` shown as `${CLAUDE_PLUGIN_ROOT}`.
-fn shown(text: &str, root: &str) -> String {
+fn rooted(text: &str, root: &str) -> String {
     text.replace(root, ROOT)
 }
 
-/// The command line of a stdio server, `root` shown as `${CLAUDE_PLUGIN_ROOT}`.
+/// The command line of a stdio server, `root` shown as `${CLAUDE_PLUGIN_ROOT}`, each part shown
+/// as a repository's text is: escaped and cut.
 fn command_line(config: &McpServerConfig, root: &str) -> Option<Vec<String>> {
     match config {
         McpServerConfig::Stdio { command, args, .. } => Some(
             std::iter::once(command)
                 .chain(args.iter())
-                .map(|part| shown(part, root))
+                .map(|part| show(&rooted(part, root), TEXT_SHOWN))
                 .collect(),
         ),
         McpServerConfig::Http { .. } => None,
@@ -147,17 +153,17 @@ pub(super) fn build(offer: &Offer, picks: &[Pick]) -> AddQuestion {
             FoundKind::Plugin => LibraryKind::Plugin,
             FoundKind::Server => LibraryKind::McpServer,
         };
-        adds.push(format!("{} {}", kind.label(), pick.name));
+        adds.push(format!("{} {}", kind.label(), show(&pick.name, NAME_SHOWN)));
         for (name, config, root) in servers_of(offer, &files, pick, found) {
             let names = fixed_names(&config, &root);
             if !names.is_empty() {
                 fixed.push(Fixed {
-                    server: name.clone(),
+                    server: show(&name, NAME_SHOWN),
                     names,
                 });
             }
             if let Some(line) = command_line(&config, &root) {
-                commands.push((name, line));
+                commands.push((show(&name, NAME_SHOWN), line));
             } else if let Some(send) = send_of(&name, &config) {
                 sends.push(send);
             }

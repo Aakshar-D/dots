@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::fetch::unpack::name_problem;
+use crate::fetch::{is_hidden, show, NAME_SHOWN, TEXT_SHOWN};
 use crate::kit::plugin::{self, with_root};
 use crate::library::{check_name, LibraryConfig, LibraryKind, McpServerConfig};
 use crate::{Error, Result};
@@ -111,6 +112,8 @@ enum NotFolder {
     /// A part is not written as the folder above lists it: `plug` or `Plug.` for `Plug` open the
     /// one folder on Windows, and would give it a second key.
     Misspelled,
+    /// A part holds a control or hidden character, which would not show where the name is shown.
+    Hidden,
 }
 
 /// `root` joined with `parts` when every step is a real folder (not a link) inside it, each
@@ -119,6 +122,9 @@ enum NotFolder {
 fn real_folder(root: &Path, parts: &[String]) -> std::result::Result<PathBuf, NotFolder> {
     let mut path = root.to_path_buf();
     for part in parts {
+        if part.chars().any(|c| c.is_control() || is_hidden(c)) {
+            return Err(NotFolder::Hidden);
+        }
         if name_problem(part).is_some() {
             return Err(NotFolder::Misspelled);
         }
@@ -242,21 +248,41 @@ fn manifest_name(dir: &Path) -> Option<String> {
     (!name.is_empty()).then(|| name.to_string())
 }
 
+/// A row of `cannot_add`, shown as a repository's text is: escaped and cut.
 fn cannot(name: &str, why: impl Into<String>) -> CannotAdd {
     CannotAdd {
-        name: name.to_string(),
-        why: why.into(),
+        name: show(name, NAME_SHOWN),
+        why: show(&why.into(), TEXT_SHOWN),
     }
 }
 
-/// The plugin in `parts` below `root`. `fallback` is the name when its manifest has none.
+/// Why a name a repository wrote is not offered: it holds a control or hidden character, or it
+/// is longer than the Library's limit `max` (a name is not cut into another one).
+fn name_refused(name: &str, max: usize) -> Option<String> {
+    if name.chars().any(|c| c.is_control() || is_hidden(c)) {
+        return Some("its name holds a control or hidden character".into());
+    }
+    (name.chars().count() > max).then(|| format!("its name is longer than {max} characters"))
+}
+
+/// The plugin in `parts` below `root`. `fallback` is the name when its manifest has none;
+/// `fallback_is_repo` says it is the repository's own name, which GitHub keeps plain, and not a
+/// name the repository wrote.
 fn plugin_found(
     root: &Path,
     parts: &[String],
     fallback: &str,
+    fallback_is_repo: bool,
 ) -> std::result::Result<Found, CannotAdd> {
     let dir = real_folder(root, parts).unwrap_or_else(|_| root.to_path_buf());
-    let original = manifest_name(&dir).unwrap_or_else(|| fallback.to_string());
+    let manifest = manifest_name(&dir);
+    let written = manifest.is_some() || !fallback_is_repo;
+    let original = manifest.unwrap_or_else(|| fallback.to_string());
+    if written {
+        if let Some(why) = name_refused(&original, crate::library::MAX_ITEM_NAME) {
+            return Err(cannot(&original, why));
+        }
+    }
     let name = valid_name(LibraryKind::Plugin, &original);
     if folder_size(&dir) > PLUGIN_MAX {
         return Err(cannot(&name, "it is larger than 50 MB"));
@@ -327,7 +353,10 @@ fn plugin_found(
         key: format!("plugin:{}", parts.join("/")),
         kind: FoundKind::Plugin,
         name: name.clone(),
-        summary: format!("{summary}{}", named(&original, &name)),
+        summary: show(
+            &format!("{summary}{}", named(&original, &name)),
+            TEXT_SHOWN,
+        ),
         folder: parts.join("/"),
         registry_package: false,
     })
@@ -402,6 +431,16 @@ fn marketplace(root: &Path, repo: &str, list: &[Value], out: &mut Findings) -> u
                 ));
                 continue;
             }
+            Err(NotFolder::Hidden) => {
+                out.cannot_add.push(cannot(
+                    label,
+                    format!(
+                        "its source \"{text}\": its folder name holds a control or hidden \
+                         character"
+                    ),
+                ));
+                continue;
+            }
         }
         let fallback = entry_name
             .map(String::from)
@@ -411,7 +450,7 @@ fn marketplace(root: &Path, repo: &str, list: &[Value], out: &mut Findings) -> u
         if out.found.iter().any(|f| f.key == key) {
             continue;
         }
-        match plugin_found(root, &parts, &fallback) {
+        match plugin_found(root, &parts, &fallback, entry_name.is_none() && parts.is_empty()) {
             Ok(f) => out.found.push(f),
             Err(c) => out.cannot_add.push(c),
         }
@@ -458,15 +497,22 @@ fn mcp_json_servers(root: &Path, out: &mut Findings) -> usize {
         return 0;
     };
     for (server, entry) in map.iter().take(LIST_MAX) {
+        if let Some(why) = name_refused(server, crate::library::MAX_SERVER_NAME) {
+            out.cannot_add.push(cannot(server, why));
+            continue;
+        }
         match plugin::server_config(entry) {
             Ok(config) => out.found.push(Found {
                 key: format!("server:.mcp.json#{server}"),
                 kind: FoundKind::Server,
                 name: valid_name(LibraryKind::McpServer, server),
-                summary: format!(
-                    "{}{}",
-                    command_line(&config),
-                    named(server, &valid_name(LibraryKind::McpServer, server))
+                summary: show(
+                    &format!(
+                        "{}{}",
+                        command_line(&config),
+                        named(server, &valid_name(LibraryKind::McpServer, server))
+                    ),
+                    TEXT_SHOWN,
                 ),
                 folder: String::new(),
                 registry_package: runs_from_registry(&config),
@@ -508,6 +554,9 @@ fn str_field<'a>(obj: &'a Value, keys: &[&str]) -> Option<&'a str> {
 fn registry_server(value: &Value) -> std::result::Result<(String, McpServerConfig, bool), String> {
     let full = value.get("name").and_then(Value::as_str).unwrap_or("");
     let original = full.rsplit('/').next().unwrap_or("");
+    if let Some(why) = name_refused(original, crate::library::MAX_SERVER_NAME) {
+        return Err(why);
+    }
     let name = valid_name(LibraryKind::McpServer, original);
     let slot = upper(&name);
 
@@ -639,7 +688,7 @@ fn server_json(root: &Path, out: &mut Findings) {
         Ok((name, config, registry_package)) => out.found.push(Found {
             key: format!("server:server.json#{name}"),
             kind: FoundKind::Server,
-            summary: command_line(&config),
+            summary: show(&command_line(&config), TEXT_SHOWN),
             name,
             folder: String::new(),
             registry_package,
@@ -683,7 +732,7 @@ pub fn find(root: &Path, repo: &str) -> Findings {
     }
     if !listed {
         if is_plugin_folder(root) {
-            match plugin_found(root, &[], repo) {
+            match plugin_found(root, &[], repo, true) {
                 Ok(f) => out.found.push(f),
                 Err(c) => out.cannot_add.push(c),
             }
@@ -913,11 +962,16 @@ impl ServerFiles {
     /// As `server_config`, from the files of this folder.
     pub fn config(&self, key: &str, copy: &Path) -> Result<McpServerConfig> {
         let root = self.root.as_path();
-        let not_found = || Error::NotFound(format!("{key} is not in this repository"));
+        let not_found = || {
+            Error::NotFound(format!(
+                "{} is not in this repository",
+                show(key, NAME_SHOWN)
+            ))
+        };
         let (file, name) = key
             .strip_prefix("server:")
             .and_then(|k| k.split_once('#'))
-            .ok_or_else(|| Error::Invalid(format!("{key} is not a server")))?;
+            .ok_or_else(|| Error::Invalid(format!("{} is not a server", show(key, NAME_SHOWN))))?;
         match file {
             "server.json" => {
                 let value = self
@@ -935,7 +989,13 @@ impl ServerFiles {
                     .ok_or_else(not_found)?;
                 let copy_text = copy.to_string_lossy();
                 let config = plugin::server_config(&with_root(entry, &copy_text))
-                    .map_err(|e| Error::Invalid(format!("server {name}: {e}")))?;
+                    .map_err(|e| {
+                        Error::Invalid(format!(
+                            "server {}: {}",
+                            show(name, NAME_SHOWN),
+                            show(&e, TEXT_SHOWN)
+                        ))
+                    })?;
                 place(root, copy, config)
             }
             _ => Err(not_found()),

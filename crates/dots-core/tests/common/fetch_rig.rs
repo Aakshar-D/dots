@@ -196,3 +196,42 @@ pub fn not_found_text(e: Error) -> String {
         other => panic!("expected NotFound, got {other:?}"),
     }
 }
+
+/// A control character, or one that changes how text looks without showing: bidi controls,
+/// zero-width and joiner characters, the tags block, line and paragraph separators.
+pub fn unseen(c: char) -> bool {
+    c.is_control()
+        || matches!(c as u32,
+            0x061C | 0x200B..=0x200F | 0x202A..=0x202E | 0x2060 | 0x2066..=0x2069 | 0xFEFF
+            | 0xE0000..=0xE007F | 0x2028 | 0x2029)
+}
+
+/// Panics when `text` holds an unseen character or is longer than `cap` characters.
+pub fn assert_shown(text: &str, cap: usize) {
+    assert!(
+        !text.chars().any(unseen),
+        "an unseen character is shown: {:?}",
+        text.chars().take(300).collect::<String>()
+    );
+    let n = text.chars().count();
+    assert!(
+        n <= cap,
+        "{n} characters are shown: {:?}",
+        text.chars().take(300).collect::<String>()
+    );
+}
+
+/// Every string of `value` (object keys too) passes `assert_shown`.
+pub fn assert_all_shown(value: &serde_json::Value, cap: usize) {
+    match value {
+        serde_json::Value::String(s) => assert_shown(s, cap),
+        serde_json::Value::Array(items) => items.iter().for_each(|v| assert_all_shown(v, cap)),
+        serde_json::Value::Object(map) => {
+            for (k, v) in map {
+                assert_shown(k, cap);
+                assert_all_shown(v, cap);
+            }
+        }
+        _ => {}
+    }
+}

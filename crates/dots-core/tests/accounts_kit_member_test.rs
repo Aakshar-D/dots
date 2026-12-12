@@ -912,6 +912,40 @@ async fn a_marketplace_root_is_matched_by_name() {
 }
 
 #[tokio::test]
+async fn the_kit_report_shows_the_repositorys_reason_escaped_and_cut() {
+    let dir = dirs();
+    let fake = FakeGitHub::start().await;
+    // The entry of the kit's plugin names a source that is not there: 100 KB with hidden
+    // characters, which the reason quotes.
+    let source = format!("./\u{200b}\u{e0041}{}", "x".repeat(100_000));
+    let market = serde_json::json!({"name": "m", "plugins": [
+        {"name": "house-tools", "source": source},
+        {"name": "a", "source": "./plugins/a"},
+    ]})
+    .to_string();
+    serve(
+        &fake,
+        SHA,
+        &[
+            (".claude-plugin/marketplace.json", &market),
+            ("plugins/a/.claude-plugin/plugin.json", r#"{"name":"a"}"#),
+            ("plugins/a/skills/s/SKILL.md", SKILL_MD),
+        ],
+        "identical",
+    );
+    let (admin_rt, picks) = repo_admin(dir.path(), "admin", "house-tools", HOUSE, SHA, false).await;
+    let path = save(&admin_rt, &picks, dir.path(), "kit").await;
+    let rt = start_on(dir.path(), "member", &fake).await;
+    let answer = yes(&rt, &path, true, &["fetch:house-tools"]).await;
+    let report = rt.kit_install(&path, answer).await.unwrap();
+    assert_eq!(names(&report.skipped), [("plugin", "house-tools")]);
+    let why = &report.skipped[0].why;
+    assert!(why.contains("house-tools cannot be added"), "{why:.300}");
+    assert!(!why.chars().any(common::fetch_rig::unseen), "{why:.300}");
+    assert!(why.chars().count() < 700, "{}", why.chars().count());
+}
+
+#[tokio::test]
 async fn a_bare_server_repository_is_not_added_through_a_kit() {
     let dir = dirs();
     let (admin_rt, picks) = repo_admin(dir.path(), "admin", "files", HOUSE, SHA, false).await;

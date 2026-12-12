@@ -451,8 +451,50 @@ fn a_bad_proposed_name_is_made_valid() {
         &json!({"name": long}).to_string(),
     );
     skill(d.path(), "skills/a", "a");
+    // A name longer than the Library allows is not cut into another name: it cannot be added.
     let f = find(d.path(), "repo");
+    assert!(f.found.is_empty(), "{:?}", f.found);
+    assert_eq!(f.cannot_add.len(), 1);
+    assert!(
+        f.cannot_add[0].why.contains("longer than 64 characters"),
+        "{:?}",
+        f.cannot_add
+    );
+    // A repository's own name is no name the repository wrote: it is made valid.
+    let d = tempfile::tempdir().unwrap();
+    skill(d.path(), "skills/a", "a");
+    let f = find(d.path(), &"r".repeat(100));
     check_name(LibraryKind::Plugin, &f.found[0].name).unwrap();
+}
+
+#[test]
+fn a_name_with_a_hidden_character_cannot_be_added() {
+    let d = tempfile::tempdir().unwrap();
+    w(
+        d.path(),
+        ".mcp.json",
+        &json!({"a\u{202e}b": {"command": "x"}, "c\u{200b}": {"command": "x"},
+                "d\ne": {"command": "x"}, "ok": {"command": "x"}})
+        .to_string(),
+    );
+    let f = find(d.path(), "repo");
+    assert_eq!(keys(&f), vec!["server:.mcp.json#ok"]);
+    assert_eq!(f.cannot_add.len(), 3, "{:?}", f.cannot_add);
+    for c in &f.cannot_add {
+        assert!(c.why.contains("hidden character"), "{c:?}");
+        assert!(!c.name.chars().any(|ch| ch.is_control()
+            || matches!(ch, '\u{202e}' | '\u{200b}')));
+    }
+    let d = tempfile::tempdir().unwrap();
+    w(
+        d.path(),
+        ".claude-plugin/plugin.json",
+        &json!({"name": "house\u{202e}tools"}).to_string(),
+    );
+    skill(d.path(), "skills/a", "a");
+    let f = find(d.path(), "repo");
+    assert!(f.found.is_empty(), "{:?}", f.found);
+    assert_eq!(f.cannot_add.len(), 1);
 }
 
 /// `json` padded with spaces to exactly `len` bytes.

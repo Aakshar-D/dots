@@ -12,7 +12,9 @@ use std::sync::Arc;
 use super::update::copy_is_named;
 use super::{remove_entry, text_of, Answer, Offer, Pick, Repos};
 use crate::fetch::found::{Found, FoundKind, ServerFiles};
-use crate::fetch::{parse_link, Findings, LinkAt, RepoLink, Report, Resolved};
+use crate::fetch::{
+    parse_link, show, Findings, LinkAt, RepoLink, Report, Resolved, NAME_SHOWN, TEXT_SHOWN,
+};
 use crate::library::{LibraryConfig, LibraryItem};
 use crate::store::ItemSource;
 use crate::util::new_id;
@@ -156,8 +158,15 @@ impl Repos {
         let Some(found) = pick_plugin(&offer.findings, name) else {
             return Err(
                 match offer.findings.cannot_add.iter().find(|c| c.name == name) {
-                    Some(no) => Error::Invalid(format!("{name} cannot be added: {}", no.why)),
-                    None => Error::NotFound(format!("{name} is not in that repository")),
+                    Some(no) => Error::Invalid(format!(
+                        "{} cannot be added: {}",
+                        show(name, NAME_SHOWN),
+                        show(&no.why, TEXT_SHOWN)
+                    )),
+                    None => Error::NotFound(format!(
+                        "{} is not in that repository",
+                        show(name, NAME_SHOWN)
+                    )),
                 },
             );
         };

@@ -166,6 +166,15 @@ fn refuses_bad_names() {
         "https://github.com/a/b/tree/main//x",
         "not a repository, folder, file or commit link",
     );
+    // A character that changes how text looks without showing: bidi, zero-width, a tag.
+    for hidden in [
+        "https://github.com/a/b/tree/main/x%E2%80%AEy",
+        "https://github.com/a/b/tree/ma%E2%80%8Bin/x",
+        "https://github.com/a/b/blob/main/x/%F3%A0%81%81.md",
+        "https://github.com/a/b/tree/main/x\u{2066}y",
+    ] {
+        refused(hidden, "not a repository, folder, file or commit link");
+    }
 }
 
 #[test]

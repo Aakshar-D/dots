@@ -26,7 +26,9 @@ use crate::engine::claude::once::OnceRunner;
 use crate::fetch::found::{find, CannotAdd, Found, FoundKind, ServerFiles};
 use crate::fetch::review::{review as ask_model, ReviewNote};
 use crate::fetch::unpack::{unpack, Limits};
-use crate::fetch::{check, parse_link, Findings, GitHub, Report, Resolved};
+use crate::fetch::{
+    check, parse_link, show, Findings, GitHub, Report, Resolved, NAME_SHOWN, TEXT_SHOWN,
+};
 use crate::kit::plugin::read_plugin;
 use crate::library::{LibraryConfig, LibraryItem, McpServerConfig, PluginConfig};
 use crate::library_service::LibraryService;
@@ -417,7 +419,7 @@ impl Repos {
         for pick in picks {
             match offer.findings.found.iter().find(|f| f.key == pick.key) {
                 Some(found) => wanted.push((pick, found)),
-                None => not_added.push((pick.name.clone(), NOT_READ.into())),
+                None => not_added.push((show(&pick.name, NAME_SHOWN), NOT_READ.into())),
             }
         }
         if wanted.is_empty() {
@@ -452,7 +454,10 @@ impl Repos {
                 Ok(item) => items.push(item),
                 Err(e) => {
                     let why = self.safe(e, &[(&copy_dir, "the copy")]);
-                    not_added.push((pick.name.clone(), text_of(why)));
+                    not_added.push((
+                        show(&pick.name, NAME_SHOWN),
+                        show(&text_of(why), TEXT_SHOWN),
+                    ));
                 }
             }
         }

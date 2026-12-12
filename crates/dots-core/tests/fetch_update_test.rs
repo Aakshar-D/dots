@@ -1266,3 +1266,30 @@ async fn a_plain_read_of_the_same_ref_is_an_update() {
     assert_eq!(row.commit, SHA2);
     assert_eq!(rig.names(), vec![COPY2.to_string()]);
 }
+
+#[tokio::test]
+async fn a_refusal_shows_the_repositorys_reason_escaped_and_cut() {
+    let rig = Rig::new().await;
+    let v1 = json!({"mcpServers": {"one": {"command": "node", "args": ["s.js"]}}}).to_string();
+    rig.serve("servers", SHA, &[(".mcp.json", &v1), ("s.js", "x\n")]);
+    let items = add(&rig, "servers", &[("server:.mcp.json#one", "one")]).await;
+    // The new commit makes the server something that cannot be added, for a reason that holds
+    // 100 KB of the repository's text with a bidi override in it.
+    let url = format!("ftp://\u{202e}\u{200b}{}", "x".repeat(100_000));
+    let v2 = json!({"mcpServers": {
+        "one": {"url": url},
+        "two": {"command": "node", "args": ["s.js"]},
+    }})
+    .to_string();
+    rig.serve("servers", SHA2, &[(".mcp.json", &v2), ("s.js", "x\n")]);
+    let (offer, _) = check(&rig, &items[0]).await;
+    let err = rig
+        .repos
+        .update(&items[0].id, &offer.id, &answer(&offer))
+        .await
+        .unwrap_err();
+    let text = err.to_string();
+    assert!(text.contains("one can no longer be added"), "{text:.300}");
+    assert!(!text.chars().any(common::fetch_rig::unseen), "{text:.300}");
+    assert!(text.chars().count() < 700, "{}", text.chars().count());
+}

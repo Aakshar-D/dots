@@ -79,7 +79,7 @@ fn decode_segment(raw: &str) -> Option<String> {
     let text = String::from_utf8(out).ok()?;
     if text
         .chars()
-        .any(|c| c == '/' || c == '\\' || c.is_control())
+        .any(|c| c == '/' || c == '\\' || c.is_control() || super::is_hidden(c))
     {
         return None;
     }

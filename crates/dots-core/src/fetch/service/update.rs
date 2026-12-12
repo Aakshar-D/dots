@@ -10,7 +10,7 @@ use serde::Serialize;
 
 use super::{text_of, Answer, Offer, RepoOffer, Repos, AGAIN};
 use crate::fetch::found::{FoundKind, ServerFiles};
-use crate::fetch::{parse_link, Finding, Report};
+use crate::fetch::{parse_link, show, Finding, Report, NAME_SHOWN, TEXT_SHOWN};
 use crate::kit::plugin::read_plugin;
 use crate::library::{LibraryConfig, LibraryItem, McpServerConfig};
 use crate::store::{ItemSource, Store};
@@ -332,7 +332,8 @@ impl Repos {
             {
                 return Err(Error::Invalid(format!(
                     "{} can no longer be added: {}. Remove it from the Library, then update.",
-                    item.name, no.why
+                    show(&item.name, NAME_SHOWN),
+                    show(&no.why, TEXT_SHOWN)
                 )));
             }
             return Err(Error::Invalid(format!(

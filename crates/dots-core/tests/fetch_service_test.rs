@@ -1414,6 +1414,86 @@ async fn nothing_from_the_repository_runs() {
 
 // ---- what is never shown ----
 
+/// 100 KB of a repository's text, with a zero-width space, a tag character and a bidi override.
+fn nasty() -> String {
+    format!("\u{200b}\u{e0041}\u{202e}{}", "x".repeat(100_000))
+}
+
+#[tokio::test]
+async fn text_a_repository_wrote_is_shown_escaped_and_cut() {
+    use common::fetch_rig::{assert_all_shown, assert_shown};
+    let rig = Rig::new().await;
+    let big = nasty();
+    let servers = json!({"mcpServers": {
+        // Zero-width and tag characters pass the Library's own check; a bidi override does not.
+        "ok": {"command": "node",
+               "args": ["\u{200b}x", "\u{e0041}y", format!("\u{200b}{}", "x".repeat(100_000))]},
+        "fx": {"url": "https://x.test/mcp",
+               "headers": {format!("API_KEY_\u{200b}{}", "k".repeat(300)): "literal-value"}},
+        "a\u{202e}b": {"command": "node"},
+        "line\nbreak": {"command": "node"},
+        "n".repeat(41): {"command": "node"},
+        "u": {"url": format!("ftp://{big}")},
+    }})
+    .to_string();
+    rig.serve("servers", SHA, &[(".mcp.json", &servers)]);
+    let market = json!({"name": "m", "plugins": [
+        {"name": "good", "source": "./good"},
+        {"name": "\u{202e}x\ny", "source": format!("./{big}")},
+        {"name": "obj", "source": {"source": "git", "url": big}},
+        {"name": "hid", "source": "./a\u{200b}b"},
+        {"name": "e".repeat(70), "source": "./long"},
+    ]})
+    .to_string();
+    rig.serve(
+        "market",
+        SHA,
+        &[
+            (".claude-plugin/marketplace.json", &market),
+            ("good/skills/s/SKILL.md", SKILL),
+            ("a\u{200b}b/skills/s/SKILL.md", SKILL),
+            ("long/skills/s/SKILL.md", SKILL),
+        ],
+    );
+
+    for repo in ["servers", "market"] {
+        let offer = rig.read(repo).await;
+        assert_all_shown(&serde_json::to_value(&offer).unwrap(), 500);
+        for no in &offer.cannot_add {
+            assert_shown(&no.name, 200);
+        }
+        let picks: Vec<Pick> = offer.found.iter().map(|f| pick(&f.key, &f.name)).collect();
+        let question = rig.repos.question(&offer.id, &picks).unwrap();
+        assert_all_shown(&serde_json::to_value(&question).unwrap(), 500);
+        for fixed in &question.fixed {
+            for name in &fixed.names {
+                assert_shown(name, 200);
+            }
+        }
+        let added = rig
+            .repos
+            .add(&offer.id, &picks, &answer(&offer))
+            .await
+            .unwrap();
+        assert_all_shown(&serde_json::to_value(&added.not_added).unwrap(), 500);
+        if repo == "servers" {
+            let keys: Vec<&str> = offer.found.iter().map(|f| f.key.as_str()).collect();
+            assert_eq!(
+                keys,
+                vec!["server:.mcp.json#fx", "server:.mcp.json#ok"],
+                "{:?}",
+                offer.cannot_add
+            );
+            assert_eq!(offer.cannot_add.len(), 4, "{:?}", offer.cannot_add);
+            assert!(!question.commands.is_empty() && !question.fixed.is_empty());
+        } else {
+            let keys: Vec<&str> = offer.found.iter().map(|f| f.key.as_str()).collect();
+            assert_eq!(keys, vec!["plugin:good"], "{:?}", offer.cannot_add);
+            assert_eq!(offer.cannot_add.len(), 4, "{:?}", offer.cannot_add);
+        }
+    }
+}
+
 #[tokio::test]
 async fn no_local_path_is_shown() {
     let rig = Rig::new().await;

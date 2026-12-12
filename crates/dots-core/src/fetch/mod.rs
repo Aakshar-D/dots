@@ -59,19 +59,24 @@ pub(crate) fn is_hidden(c: char) -> bool {
         | 0x2028 | 0x2029)
 }
 
+/// `ch` as `escape` writes it.
+fn escaped(ch: char) -> String {
+    match ch {
+        '\n' => "\\n".to_string(),
+        '\r' => "\\r".to_string(),
+        '\t' => "\\t".to_string(),
+        c if c.is_control() || is_hidden(c) => format!("\\u{{{:x}}}", c as u32),
+        c => c.to_string(),
+    }
+}
+
 /// `text` with control characters and `is_hidden` ones as escapes (`\n`, `\u{1b}`, `\u{202e}`),
 /// cut to `cap` characters of output when there is a cap.
 pub(crate) fn escape(text: &str, cap: Option<usize>) -> String {
     let mut out = String::new();
     let mut count = 0;
     for ch in text.chars() {
-        let piece = match ch {
-            '\n' => "\\n".to_string(),
-            '\r' => "\\r".to_string(),
-            '\t' => "\\t".to_string(),
-            c if c.is_control() || is_hidden(c) => format!("\\u{{{:x}}}", c as u32),
-            c => c.to_string(),
-        };
+        let piece = escaped(ch);
         let chars = piece.chars().count();
         if cap.is_some_and(|cap| count + chars > cap) {
             break;
@@ -86,4 +91,51 @@ pub(crate) fn escape(text: &str, cap: Option<usize>) -> String {
 /// characters.
 pub fn excerpt(text: &str) -> String {
     escape(text, Some(200))
+}
+
+/// The most characters of a name a repository wrote that are shown.
+pub(crate) const NAME_SHOWN: usize = 200;
+/// The most characters of a command line, a summary or a reason a repository wrote that are
+/// shown.
+pub(crate) const TEXT_SHOWN: usize = 500;
+
+/// `text` as a person may be shown it when a repository wrote it: control and hidden characters
+/// as escapes, as the report's excerpt shows them, and cut to `cap` characters, a cut marked by
+/// a closing `…`. What is stored (a Library item's config) is never this: only what is shown.
+pub(crate) fn show(text: &str, cap: usize) -> String {
+    let mut out = String::new();
+    let mut count = 0;
+    let mut pieces = text.chars().map(escaped).peekable();
+    while let Some(piece) = pieces.next() {
+        let chars = piece.chars().count();
+        // The last piece may fill the cap; any other leaves room for the mark.
+        let room = if pieces.peek().is_none() {
+            cap
+        } else {
+            cap.saturating_sub(1)
+        };
+        if count + chars > room {
+            out.push('…');
+            return out;
+        }
+        count += chars;
+        out.push_str(&piece);
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn show_escapes_and_marks_a_cut() {
+        assert_eq!(show("abcde", 5), "abcde");
+        assert_eq!(show("abcdef", 5), "abcd…");
+        assert_eq!(show("a\u{202e}b\nc", 50), "a\\u{202e}b\\nc");
+        let long = show(&format!("\u{200b}{}", "x".repeat(100_000)), 500);
+        assert_eq!(long.chars().count(), 500);
+        assert!(long.starts_with("\\u{200b}x") && long.ends_with('…'));
+        assert!(!long.chars().any(|c| c.is_control() || is_hidden(c)));
+    }
 }
