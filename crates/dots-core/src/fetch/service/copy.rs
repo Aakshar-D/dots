@@ -144,19 +144,39 @@ fn is_absolute(text: &str) -> bool {
         || text.as_bytes().get(1) == Some(&b':')
 }
 
-/// Whether the stdio server `config` points outside the copy `copy`: its command, an argument
-/// or its working folder has a `..` part (split on `/` and `\\`, whatever else it holds), or
-/// its working folder is an absolute path that is not in the copy. An http server has no path.
+/// Whether every place the copy's path `copy` occurs in `text` ends there: the next character
+/// is the end of the text, `/` or `\`. `<copy>-other/x` is another folder, not the copy's.
+fn copy_path_ends_where_it_should(text: &str, copy: &str) -> bool {
+    text.match_indices(copy).all(|(at, _)| {
+        matches!(
+            text[at + copy.len()..].chars().next(),
+            None | Some('/' | '\\')
+        )
+    })
+}
+
+/// Whether the stdio server `config` points outside the copy `copy`:
+/// - its command, an argument or its working folder has a `..` part (split on `/`, `\` and
+///   `=`, so `--root=../x` counts), whatever else it holds;
+/// - the copy's path occurs in one of them and is followed by something other than a separator
+///   (`<copy>-deadbeef/x.js` is beside the copy);
+/// - its working folder is an absolute path that is not the copy or inside it.
+///
+/// An http server has no path.
 pub(super) fn points_outside(config: &McpServerConfig, copy: &str) -> bool {
     match config {
         McpServerConfig::Stdio {
             command, args, cwd, ..
         } => {
-            let up = |text: &String| text.split(['/', '\\']).any(|part| part == "..");
-            std::iter::once(command)
-                .chain(args.iter())
-                .chain(cwd.iter())
-                .any(up)
+            let up = |text: &String| text.split(['/', '\\', '=']).any(|part| part == "..");
+            let beside = |text: &String| !copy_path_ends_where_it_should(text, copy);
+            let all = || {
+                std::iter::once(command)
+                    .chain(args.iter())
+                    .chain(cwd.iter())
+            };
+            all().any(up)
+                || all().any(beside)
                 || cwd
                     .as_deref()
                     .is_some_and(|c| is_absolute(c) && !c.starts_with(copy))

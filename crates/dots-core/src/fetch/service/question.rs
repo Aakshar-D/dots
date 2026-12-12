@@ -11,6 +11,7 @@ use crate::fetch::found::{server_config, Found, FoundKind};
 use crate::fetch::GROUPS;
 use crate::kit::plugin::read_plugin;
 use crate::library::{http_origin, LibraryKind, McpServerConfig};
+use crate::vault::literals::hidden;
 
 /// Where the copy's folder stands in what a person reads.
 const ROOT: &str = "${CLAUDE_PLUGIN_ROOT}";
@@ -23,9 +24,8 @@ pub struct Send {
     pub origin: String,
 }
 
-/// The names of the env keys and headers of a server whose values are fixed text in the
-/// repository's config: a value that reads no variable. They are stored as written, or, for
-/// a secret-looking one, moved into Personal by the Library; the values are never shown.
+/// The names of the env keys and headers of a server whose values the Library moves into
+/// Personal when the server is added; the values are never shown.
 #[derive(Serialize, Clone, PartialEq, Debug)]
 pub struct Fixed {
     pub server: String,
@@ -51,13 +51,16 @@ pub struct AddQuestion {
     pub fixed: Vec<Fixed>,
 }
 
-/// The names in `config`'s env or headers whose values read no variable (`root` shown as
-/// `${CLAUDE_PLUGIN_ROOT}` first, which is a reference).
+/// The names in `config`'s env or headers whose values the Library will move into Personal
+/// when the server is added (its own `hidden` test: a secret-looking key and a value that reads
+/// no variable), with `root` shown as `${CLAUDE_PLUGIN_ROOT}` first, which is a reference. The
+/// report's wider test of what is shown as "a fixed value" is about what a person sees there,
+/// not about what is moved.
 fn fixed_names(config: &McpServerConfig, root: &str) -> Vec<String> {
     let (McpServerConfig::Stdio { env: map, .. } | McpServerConfig::Http { headers: map, .. }) =
         config;
     map.iter()
-        .filter(|(_, value)| !shown(value, root).contains("${"))
+        .filter(|(name, value)| hidden(name, &shown(value, root)))
         .map(|(name, _)| name.clone())
         .collect()
 }

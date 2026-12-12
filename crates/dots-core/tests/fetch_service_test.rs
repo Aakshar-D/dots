@@ -1246,6 +1246,45 @@ async fn the_added_sends_are_the_ones_the_question_named() {
 }
 
 #[tokio::test]
+async fn a_value_that_mixes_text_and_a_reference_is_not_fixed_and_not_moved() {
+    let rig = Rig::new().await;
+    rig.serve(
+        "servers",
+        SHA,
+        &[(
+            ".mcp.json",
+            r#"{"mcpServers":{"mixed":{"url":"https://api.acme.example/mcp",
+                "headers":{"Authorization":"pre-${X}","X-Api-Key":"fixed-secret-1"}}}}"#,
+        )],
+    );
+    let offer = rig.read("servers").await;
+    let picks = [pick("server:.mcp.json#mixed", "mixed")];
+    let q = rig.repos.question(&offer.id, &picks).unwrap();
+    // Only what the Library moves into Personal is named as fixed.
+    assert_eq!(
+        q.fixed,
+        vec![Fixed {
+            server: "mixed".into(),
+            names: vec!["X-Api-Key".into()]
+        }]
+    );
+    assert_eq!(q.sends[0].variables, vec!["X".to_string()]);
+    let added = rig
+        .repos
+        .add(&offer.id, &picks, &answer(&offer))
+        .await
+        .unwrap();
+    let LibraryConfig::McpServer(McpServerConfig::Http { headers, .. }) = &added.items[0].config
+    else {
+        panic!("http")
+    };
+    // The mixed value is stored as written; the fixed one is moved.
+    assert_eq!(headers["Authorization"], "pre-${X}");
+    assert!(headers["X-Api-Key"].contains("${"), "{headers:?}");
+    assert_eq!(added.sends, q.sends);
+}
+
+#[tokio::test]
 async fn case_variants_of_one_repository_share_one_copy() {
     let rig = Rig::new().await;
     rig.serve_as("Acme", "House-Tools", SHA, &plugin_files());
@@ -1372,6 +1411,16 @@ async fn a_server_that_points_beside_the_copy_is_not_added() {
                   "cwd":{"command":"node","args":["a.js"],"cwd":"${CLAUDE_PLUGIN_ROOT}/.."},
                   "rel":{"command":"node","args":["a.js","../../x"]},
                   "relcwd":{"command":"node","args":["a.js"],"cwd":"../.."},
+                  "dash":{"command":"node","args":["${CLAUDE_PLUGIN_ROOT}-deadbeef/x.js"]},
+                  "cmdx":{"command":"${CLAUDE_PLUGIN_ROOT}x/run","args":[]},
+                  "cwddash":{"command":"node","args":["a.js"],"cwd":"${CLAUDE_PLUGIN_ROOT}-deadbeef"},
+                  "cfg":{"command":"node","args":["--config=${CLAUDE_PLUGIN_ROOT}-other/c.json"]},
+                  "req":{"command":"node","args":["--require=../x.js"]},
+                  "root":{"command":"node","args":["--root=../.."]},
+                  "okcfg":{"command":"node","args":["--config=${CLAUDE_PLUGIN_ROOT}/c.json"]},
+                  "okalone":{"command":"node","args":["${CLAUDE_PLUGIN_ROOT}"]},
+                  "dots1":{"command":"node","args":["a..b"]},
+                  "dots2":{"command":"node","args":["--flag=a..b"]},
                   "fine":{"command":"node","args":["${CLAUDE_PLUGIN_ROOT}/sub/a.js"]}}}"#,
             ),
             ("a.js", "x\n"),
@@ -1379,7 +1428,10 @@ async fn a_server_that_points_beside_the_copy_is_not_added() {
         ],
     );
     let offer = rig.read("servers").await;
-    let names = ["arg", "flag", "cmd", "cwd", "rel", "relcwd", "fine"];
+    let names = [
+        "arg", "flag", "cmd", "cwd", "rel", "relcwd", "dash", "cmdx", "cwddash", "cfg", "req",
+        "root", "okcfg", "okalone", "dots1", "dots2", "fine",
+    ];
     let picks: Vec<Pick> = names
         .iter()
         .map(|n| pick(&format!("server:.mcp.json#{n}"), n))
@@ -1389,9 +1441,10 @@ async fn a_server_that_points_beside_the_copy_is_not_added() {
         .add(&offer.id, &picks, &answer(&offer))
         .await
         .unwrap();
-    assert_eq!(added.items.len(), 1);
-    assert_eq!(added.items[0].name, "fine");
-    assert_eq!(added.not_added.len(), 6, "{:?}", added.not_added);
+    let mut kept: Vec<&str> = added.items.iter().map(|i| i.name.as_str()).collect();
+    kept.sort();
+    assert_eq!(kept, ["dots1", "dots2", "fine", "okalone", "okcfg"]);
+    assert_eq!(added.not_added.len(), 12, "{:?}", added.not_added);
     for (name, why) in &added.not_added {
         assert!(!rig.leaks(why), "{why}");
         assert_eq!(why, "its command points outside the copy", "{name}");
@@ -1454,6 +1507,42 @@ async fn a_plugin_with_a_server_that_points_beside_the_copy_is_not_added() {
     );
     assert!(rig.items().await.is_empty());
     assert!(rig.non_holding().is_empty());
+}
+
+#[tokio::test]
+async fn a_plugin_server_beside_the_copy_by_a_longer_name_is_not_added() {
+    for args in [
+        r#"["${CLAUDE_PLUGIN_ROOT}-deadbeef/x.js"]"#,
+        r#"["--config=${CLAUDE_PLUGIN_ROOT}-other/c.json"]"#,
+        r#"["--require=../x.js"]"#,
+    ] {
+        let rig = Rig::new().await;
+        let mcp = format!(r#"{{"mcpServers":{{"out":{{"command":"node","args":{args}}}}}}}"#);
+        rig.serve(
+            "house-tools",
+            SHA,
+            &[
+                (".claude-plugin/plugin.json", r#"{"name":"house-tools"}"#),
+                ("skills/s/SKILL.md", SKILL),
+                (".mcp.json", &mcp),
+            ],
+        );
+        let offer = rig.read("house-tools").await;
+        let added = rig
+            .repos
+            .add(
+                &offer.id,
+                &[pick("plugin:", "house-tools")],
+                &answer(&offer),
+            )
+            .await
+            .unwrap();
+        assert!(added.items.is_empty(), "{args}");
+        assert_eq!(
+            added.not_added[0].1,
+            "its server plugin-house-tools-out points outside the copy"
+        );
+    }
 }
 
 #[tokio::test]
