@@ -793,6 +793,10 @@ impl Runtime {
             )),
             fetched,
         );
+        // Nor is a repository being read: a holding folder is what a stop left, and no offer
+        // survives a restart. Only here, before anything can read an offer; a later sweep
+        // would delete a live offer's folder. It returns nothing and cannot fail the start.
+        repos.sweep();
         Ok(Runtime {
             dot_admin,
             makers,
@@ -2030,6 +2034,84 @@ impl Runtime {
     /// The Library: what the `library_*` commands call (MCP/skills spec section 9).
     pub fn library(&self) -> &LibraryService {
         &self.library
+    }
+
+    /// Reads a GitHub link: the commit is resolved, its folder downloaded, unpacked and checked,
+    /// and what can be added is held as an offer (add from GitHub design section 13).
+    pub async fn repo_read(&self, link: &str) -> Result<crate::fetch::RepoOffer> {
+        self.repos.read(link).await
+    }
+
+    /// Asks the model for a note on the offer's files, with the model the drafts use.
+    pub async fn repo_review(&self, offer_id: &str) -> Result<crate::fetch::ReviewNote> {
+        let model = self.settings.lock().await.default_model.clone();
+        self.repos
+            .review(offer_id, crate::skill_creator::draft_model(&model))
+            .await
+    }
+
+    /// Cancels the model's note for the offer, if it is being asked for.
+    pub fn repo_review_cancel(&self, offer_id: &str) {
+        self.repos.review_cancel(offer_id);
+    }
+
+    /// What adding `picks` would ask the person. It changes nothing.
+    pub fn repo_question(
+        &self,
+        offer_id: &str,
+        picks: &[crate::fetch::Pick],
+    ) -> Result<crate::fetch::AddQuestion> {
+        self.repos.question(offer_id, picks)
+    }
+
+    /// Adds `picks` to the Library after the yes, and tells the screens each item changed.
+    pub async fn repo_add(
+        &self,
+        offer_id: &str,
+        picks: &[crate::fetch::Pick],
+        answer: &crate::fetch::Answer,
+    ) -> Result<crate::fetch::Added> {
+        let added = self.repos.add(offer_id, picks, answer).await?;
+        for item in &added.items {
+            let _ = self.bus.send(RuntimeEvent::LibraryUpdated {
+                item_id: item.id.clone(),
+            });
+        }
+        Ok(added)
+    }
+
+    /// Lets go of an offer and its holding folder.
+    pub fn repo_discard(&self, offer_id: &str) {
+        self.repos.discard(offer_id);
+    }
+
+    /// Reads the item's ref again; `None` when it is where the item is.
+    pub async fn repo_update_check(
+        &self,
+        item_id: &str,
+    ) -> Result<Option<crate::fetch::UpdateOffer>> {
+        self.repos.update_check(item_id).await
+    }
+
+    /// Moves the item, and every item on its copy, to the offered commit. A partial failure
+    /// cannot be told apart from another error by its type and has moved some items, so the
+    /// screens are told after every outcome, the item asked about and every item moved.
+    pub async fn repo_update(
+        &self,
+        item_id: &str,
+        offer_id: &str,
+        answer: &crate::fetch::Answer,
+    ) -> Result<Vec<crate::library::LibraryItem>> {
+        let result = self.repos.update(item_id, offer_id, answer).await;
+        let mut ids = vec![item_id.to_string()];
+        if let Ok(items) = &result {
+            ids.extend(items.iter().map(|i| i.id.clone()));
+        }
+        ids.dedup();
+        for item_id in ids {
+            let _ = self.bus.send(RuntimeEvent::LibraryUpdated { item_id });
+        }
+        result
     }
 
     /// The installed apps (app library spec).
