@@ -1678,6 +1678,7 @@ version = "0.5.8"
 dependencies = [
  "aes-gcm",
  "age",
+ "aho-corasick",
  "anyhow",
  "async-imap",
  "async-trait",
@@ -1687,6 +1688,7 @@ dependencies = [
  "cron",
  "crypto_box",
  "dots-core",
+ "flate2",
  "futures-util",
  "getrandom 0.3.4",
  "globset",
@@ -1711,6 +1713,7 @@ dependencies = [
  "similar",
  "sqlx",
  "subtle",
+ "tar",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",

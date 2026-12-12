@@ -95,7 +95,7 @@ fn names_of_md(dir: &Path) -> Vec<String> {
 }
 
 /// `value` with `${CLAUDE_PLUGIN_ROOT}` replaced in every string.
-fn with_root(value: &Value, root: &str) -> Value {
+pub(crate) fn with_root(value: &Value, root: &str) -> Value {
     match value {
         Value::String(s) => Value::String(s.replace("${CLAUDE_PLUGIN_ROOT}", root)),
         Value::Array(a) => Value::Array(a.iter().map(|v| with_root(v, root)).collect()),
@@ -110,7 +110,7 @@ fn with_root(value: &Value, root: &str) -> Value {
 
 /// One entry of an `mcpServers` object as a Library config: `type` is `stdio`, `http`, `sse` or
 /// `streamable-http`; without it a `url` means http and a `command` stdio.
-fn server_config(entry: &Value) -> std::result::Result<McpServerConfig, String> {
+pub(crate) fn server_config(entry: &Value) -> std::result::Result<McpServerConfig, String> {
     let obj = entry.as_object().ok_or("not an object")?;
     let text = |v: &Value| match v {
         Value::String(s) => s.clone(),
@@ -163,7 +163,7 @@ fn server_config(entry: &Value) -> std::result::Result<McpServerConfig, String> 
 }
 
 /// The servers of an `.mcp.json` value: `{"mcpServers": {...}}` or the servers object itself.
-fn servers_object(value: &Value) -> Option<&Map<String, Value>> {
+pub(crate) fn servers_object(value: &Value) -> Option<&Map<String, Value>> {
     let obj = value.as_object()?;
     match obj.get("mcpServers") {
         Some(Value::Object(inner)) => Some(inner),

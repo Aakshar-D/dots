@@ -62,6 +62,20 @@ pub struct LibraryEntry {
     /// A skill whose folder is in Dots' skills folder: removing it deletes the folder too
     /// (skill creator spec §7).
     pub dots_folder: bool,
+    /// The repository and commit it was added from (add from GitHub spec section 10).
+    pub source: Option<EntrySource>,
+}
+
+/// Where a Library item was added from, as the Library screen shows it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct EntrySource {
+    /// `https://github.com/<owner>/<repo>`.
+    pub source: String,
+    pub commit: String,
+    /// The linked folder; empty for the root.
+    pub folder: String,
+    /// The branch or tag of the link; `None` for a link to a commit.
+    pub ref_name: Option<String>,
 }
 
 /// An MCP server's catalog in one scope.
@@ -422,12 +436,21 @@ pub(crate) async fn refresh_plugin(
 pub const APPS_ELSEWHERE: &str =
     "apps join the Library through review, and change or go on the Apps screen";
 
+/// Cloned freely: every clone shares `fetched_copies`.
+#[derive(Clone)]
 pub struct LibraryService {
     store: Store,
     bus: Bus,
     skills_dir: Option<PathBuf>,
+    /// Where clean copies of fetched repositories live (`<data>/fetched`).
+    fetched_dir: Option<PathBuf>,
     /// Where a probe, a check and the missing variables read `${VAR}`: Personal.
     vault: Vault,
+    /// Held while a clean copy of a fetched repository is made or checked for use and its rows
+    /// are written (`fetch::service::Repos::add`), and while `remove` decides that no row names
+    /// a copy and deletes it: a re-add of a commit cannot lose the copy a removal is deleting.
+    /// The same lock in every clone.
+    pub(crate) fetched_copies: std::sync::Arc<tokio::sync::Mutex<()>>,
 }
 
 impl LibraryService {
@@ -437,6 +460,8 @@ impl LibraryService {
             store,
             bus,
             skills_dir: None,
+            fetched_dir: None,
+            fetched_copies: std::sync::Arc::new(tokio::sync::Mutex::new(())),
         }
     }
 
@@ -450,6 +475,13 @@ impl LibraryService {
     /// it, `create_skill` fails and no skill is Dots' own.
     pub fn with_skills_dir(mut self, dir: PathBuf) -> LibraryService {
         self.skills_dir = Some(dir);
+        self
+    }
+
+    /// Where clean copies of fetched repositories live (`<data>/fetched`). Without it, removing
+    /// an item deletes no copy.
+    pub fn with_fetched_dir(mut self, dir: PathBuf) -> LibraryService {
+        self.fetched_dir = Some(dir);
         self
     }
 
@@ -512,6 +544,23 @@ impl LibraryService {
                 .collect::<Vec<_>>()
         })
         .await?;
+        let mut sources: HashMap<String, EntrySource> = self
+            .store
+            .library_sources()
+            .await?
+            .into_iter()
+            .map(|r| {
+                (
+                    r.item_id,
+                    EntrySource {
+                        source: r.source,
+                        commit: r.commit,
+                        folder: r.folder,
+                        ref_name: r.ref_name,
+                    },
+                )
+            })
+            .collect();
         let mut entries = Vec::new();
         for (item, (read, dots_folder)) in items.iter().zip(read) {
             let users = self.store.dots_using(item).await?;
@@ -536,6 +585,7 @@ impl LibraryService {
                 context: None,
                 problem: None,
                 dots_folder,
+                source: sources.remove(&item.id),
             };
             if let LibraryConfig::McpServer(config) = &item.config {
                 entry.catalogs = scopes
@@ -711,8 +761,13 @@ impl LibraryService {
             .await??;
         }
         let owned = self.store.owned_library_items(id).await?;
+        // The row goes with the item (ON DELETE CASCADE); its copy is read first.
+        let source = self.store.library_source(id).await?;
         self.store.remove_library_item(id).await?;
         publish(&self.bus, id);
+        if let Some(source) = source {
+            self.delete_unused_copy(&source.copy_path).await;
+        }
         // A connector's server takes its values and sign-in with it, whichever screen removed it
         // (connectors spec §4): nothing else reads `CONNECTOR_<NAME>_…`.
         if item.kind() == LibraryKind::McpServer && item.owner_id.is_none() {
@@ -726,6 +781,51 @@ impl LibraryService {
             publish(&self.bus, &server.id);
         }
         Ok(())
+    }
+
+    /// Takes back an item that was just added from a fetched repository and could not be
+    /// recorded as such, with the servers it owns. It deletes no copy.
+    pub(crate) async fn forget_added(&self, id: &str) -> Result<()> {
+        let owned = self.store.owned_library_items(id).await?;
+        self.store.remove_library_item(id).await?;
+        publish(&self.bus, id);
+        for server in owned {
+            publish(&self.bus, &server.id);
+        }
+        Ok(())
+    }
+
+    /// Deletes the clean copy `copy_path` of a fetched repository when no row names it any more
+    /// and it is a folder inside the fetched folder, compared after resolving both (the path is
+    /// whatever the database holds). Best effort: a failure is logged, not returned.
+    pub(crate) async fn delete_unused_copy(&self, copy_path: &str) {
+        let Some(fetched) = self.fetched_dir.clone() else {
+            return;
+        };
+        // Held from the look at the rows to the deletion; an add of the same commit waits.
+        let _copies = self.fetched_copies.lock().await;
+        match self.store.library_sources_of_copy(copy_path).await {
+            Ok(rows) if rows.is_empty() => {}
+            Ok(_) => return,
+            Err(e) => {
+                tracing::warn!("could not check who else reads {copy_path}: {e}");
+                return;
+            }
+        }
+        let copy = PathBuf::from(copy_path);
+        let outcome = blocking(move || {
+            if skill_creator::is_inside(&copy, &fetched) {
+                std::fs::remove_dir_all(&copy)
+            } else {
+                Ok(())
+            }
+        })
+        .await;
+        match outcome {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => tracing::warn!("could not delete the copy {copy_path}: {e}"),
+            Err(e) => tracing::warn!("could not delete the copy {copy_path}: {e}"),
+        }
     }
 
     /// Starts or reaches the server of `config` and lists its tools, without saving anything

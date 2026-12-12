@@ -57,7 +57,7 @@ pub enum OfferState {
 /// Code of a kit that would run on this PC, which the person allows by `key`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct CodeItem {
-    /// `app:<name>`, `plugin:<name>` or `sol:<name>`.
+    /// `app:<name>`, `plugin:<name>`, `fetch:<name>` or `sol:<name>`.
     pub key: String,
     pub kind: String,
     pub name: String,
@@ -169,6 +169,30 @@ pub fn plugin_key(name: &str) -> String {
     format!("plugin:{name}")
 }
 
+/// The key a person allows a plugin to be downloaded from its repository by.
+pub fn fetch_key(name: &str) -> String {
+    format!("fetch:{name}")
+}
+
+/// `text` as it is shown when someone else wrote it: control characters and characters that
+/// change how text looks without showing become escapes, and it is cut to 200 characters.
+fn shown(text: &str) -> String {
+    crate::fetch::excerpt(text)
+}
+
+/// A repository plugin as a person is told of it: `owner/repo` of a GitHub link, else the
+/// address as written, cleaned and cut; and the first 7 digits of the commit.
+pub fn repo_label(source: &str, commit: &str) -> String {
+    let place = match crate::fetch::parse_link(source) {
+        Ok(link) if link.at == crate::fetch::LinkAt::Head => {
+            format!("{}/{}", link.owner, link.repo)
+        }
+        _ => shown(source),
+    };
+    let first: String = commit.chars().take(7).collect();
+    format!("{place} at {}", shown(&first))
+}
+
 /// The key a person allows a sol with more than a new sol's rights by.
 pub fn sol_key(name: &str) -> String {
     format!("sol:{name}")
@@ -215,23 +239,33 @@ pub fn code_items(kit: &Kit) -> Vec<CodeItem> {
             });
         }
     }
-    for plugin in kit.plugins.iter().filter(|plugin| plugin.hooks) {
-        let from = match &plugin.from {
-            PluginFrom::Repo { source, commit } => {
-                format!("{source} at {}", commit.get(..7).unwrap_or(commit))
-            }
+    for plugin in &kit.plugins {
+        match &plugin.from {
+            // Downloaded from the repository, checked and added with its hooks off: the person
+            // has not seen its check, so its hooks are never offered here.
+            PluginFrom::Repo { source, commit } => code.push(CodeItem {
+                key: fetch_key(&plugin.name),
+                kind: "plugin".into(),
+                name: plugin.name.clone(),
+                what: format!(
+                    "downloads the plugin from {} and adds it",
+                    repo_label(source, commit)
+                ),
+            }),
             PluginFrom::Marketplace {
-                plugin,
+                plugin: named,
                 marketplace,
                 ..
-            } => format!("{plugin} of the {marketplace} marketplace"),
-        };
-        code.push(CodeItem {
-            key: plugin_key(&plugin.name),
-            kind: "plugin".into(),
-            name: plugin.name.clone(),
-            what: format!("runs the hooks of the plugin {from}"),
-        });
+            } if plugin.hooks => code.push(CodeItem {
+                key: plugin_key(&plugin.name),
+                kind: "plugin".into(),
+                name: plugin.name.clone(),
+                what: format!(
+                    "runs the hooks of the plugin {named} of the {marketplace} marketplace"
+                ),
+            }),
+            PluginFrom::Marketplace { .. } => {}
+        }
     }
     for sol in &kit.sols {
         let cautions = sol

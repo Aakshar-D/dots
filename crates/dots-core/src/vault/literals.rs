@@ -93,7 +93,7 @@ fn looks_like_path(value: &str) -> bool {
 
 /// Whether the value under `key` moves to Personal: a secret-looking key, a value that is not
 /// empty, not `${…}`, and not a plain URL under an `AUTH`-like key, or a path.
-fn hidden(key: &str, value: &str) -> bool {
+pub(crate) fn hidden(key: &str, value: &str) -> bool {
     let trimmed = value.trim();
     looks_secret(key)
         && !value.contains("${")

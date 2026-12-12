@@ -118,6 +118,10 @@ pub struct Config {
     /// spec section 3). `Config::new` has none, so a test never reads the real one; the app's
     /// configuration has `CLAUDE_CONFIG_DIR` or the home's `.claude`, then `projects`.
     pub claude_projects: Option<PathBuf>,
+    /// The addresses of `api.github.com` and `codeload.github.com` that reading a repository
+    /// uses. `None`: GitHub itself, which is what the app has; a test points them at a fake.
+    #[doc(hidden)]
+    pub github: Option<(String, String)>,
 }
 
 impl Config {
@@ -142,6 +146,7 @@ impl Config {
             usage_sender: Arc::new(crate::usage_counts::HttpSender::default()),
             audit_transport: Arc::new(crate::vault::audit::HttpTransport::default()),
             claude_projects: None,
+            github: None,
         }
     }
 
@@ -262,6 +267,9 @@ pub struct Runtime {
     scheduler: Arc<Scheduler>,
     watchers: Arc<crate::watchers::Watchers>,
     library: LibraryService,
+    /// Repositories read from GitHub, and what a kit's plugin fetches through. It holds a clone
+    /// of `library`, so that both take the same lock for clean copies.
+    repos: crate::fetch::Repos,
     vault: Vault,
     skill_drafts: SkillDrafts,
     /// The setup agent's requests (setup agent spec §9).
@@ -763,12 +771,37 @@ impl Runtime {
         // is and delivers the wakes that waited across the restart (dots-make-dots design
         // section 8).
         makers.spawn_wakes(shutdown.clone());
+        let fetched = cfg.data_dir.join("fetched");
+        let library = LibraryService::new(store.clone(), bus.clone())
+            .with_skills_dir(cfg.data_dir.join(SKILLS_DIR))
+            .with_fetched_dir(fetched.clone())
+            .with_vault(vault.clone());
+        let github = match &cfg.github {
+            Some((api, codeload)) => crate::fetch::GitHub::at(api, codeload),
+            None => crate::fetch::GitHub::new(),
+        };
+        let repos = crate::fetch::Repos::new(
+            store.clone(),
+            library.clone(),
+            github,
+            Arc::new(crate::engine::claude::once::OnceRunner::new(
+                claude_program.clone(),
+                cfg.claude_env.clone(),
+                cfg.data_dir.join(DRAFTS_DIR),
+                cfg.draft_limit,
+                shutdown.clone(),
+            )),
+            fetched,
+        );
+        // Nor is a repository being read: a holding folder is what a stop left, and no offer
+        // survives a restart. Only here, before anything can read an offer; a later sweep
+        // would delete a live offer's folder. It returns nothing and cannot fail the start.
+        repos.sweep();
         Ok(Runtime {
             dot_admin,
             makers,
-            library: LibraryService::new(store.clone(), bus.clone())
-                .with_skills_dir(cfg.data_dir.join(SKILLS_DIR))
-                .with_vault(vault.clone()),
+            library,
+            repos,
             vault,
             store,
             bus,
@@ -2003,6 +2036,68 @@ impl Runtime {
         &self.library
     }
 
+    /// Reads a GitHub link: the commit is resolved, its folder downloaded, unpacked and checked,
+    /// and what can be added is held as an offer (add from GitHub design section 13).
+    pub async fn repo_read(&self, link: &str) -> Result<crate::fetch::RepoOffer> {
+        self.repos.read(link).await
+    }
+
+    /// Asks the model for a note on the offer's files, with the model the drafts use.
+    pub async fn repo_review(&self, offer_id: &str) -> Result<crate::fetch::ReviewNote> {
+        let model = self.settings.lock().await.default_model.clone();
+        self.repos
+            .review(offer_id, crate::skill_creator::draft_model(&model))
+            .await
+    }
+
+    /// Cancels the model's note for the offer, if it is being asked for.
+    pub fn repo_review_cancel(&self, offer_id: &str) {
+        self.repos.review_cancel(offer_id);
+    }
+
+    /// What adding `picks` would ask the person. It changes nothing.
+    pub fn repo_question(
+        &self,
+        offer_id: &str,
+        picks: &[crate::fetch::Pick],
+    ) -> Result<crate::fetch::AddQuestion> {
+        self.repos.question(offer_id, picks)
+    }
+
+    /// Adds `picks` to the Library after the yes. The Library publishes each change itself.
+    pub async fn repo_add(
+        &self,
+        offer_id: &str,
+        picks: &[crate::fetch::Pick],
+        answer: &crate::fetch::Answer,
+    ) -> Result<crate::fetch::Added> {
+        self.repos.add(offer_id, picks, answer).await
+    }
+
+    /// Lets go of an offer and its holding folder.
+    pub fn repo_discard(&self, offer_id: &str) {
+        self.repos.discard(offer_id);
+    }
+
+    /// Reads the item's ref again; `None` when it is where the item is.
+    pub async fn repo_update_check(
+        &self,
+        item_id: &str,
+    ) -> Result<Option<crate::fetch::UpdateOffer>> {
+        self.repos.update_check(item_id).await
+    }
+
+    /// Moves the item, and every item on its copy, to the offered commit. The Library
+    /// publishes each change itself, also those of a partial failure.
+    pub async fn repo_update(
+        &self,
+        item_id: &str,
+        offer_id: &str,
+        answer: &crate::fetch::Answer,
+    ) -> Result<Vec<crate::library::LibraryItem>> {
+        self.repos.update(item_id, offer_id, answer).await
+    }
+
     /// The installed apps (app library spec).
     pub fn apps(&self) -> &crate::apps::Apps {
         &self.apps
@@ -2806,9 +2901,10 @@ impl Runtime {
         answer: crate::accounts::KitAnswer,
     ) -> Result<crate::accounts::KitInstalled> {
         use crate::accounts::{
-            app_key, code_items, plugin_key, sol_key, write_folder, AcceptedMark, KitInstalled,
-            KitItem, KitServer, PluginFrom, TrustedSigner,
+            app_key, code_items, fetch_key, plugin_key, repo_label, sol_key, write_folder,
+            AcceptedMark, KitInstalled, KitItem, KitServer, PluginFrom, TrustedSigner,
         };
+        use crate::fetch::{parse_link, LinkAt, GITHUB_ONLY};
         use crate::library::{
             ContextConfig, LibraryConfig, McpServerConfig, PluginConfig, SkillConfig,
         };
@@ -3006,21 +3102,88 @@ impl Runtime {
             }
         }
 
-        // Plugins: Sage fetches none. One that Claude Code has installed is added, with its
-        // hooks off until the person allows them.
+        // Plugins. One of a GitHub repository is downloaded, checked and added with its hooks off,
+        // only when the person allowed `fetch:<name>`; the kit cannot allow it, and allowing
+        // `plugin:<name>` does not turn the hooks on. One that Claude Code has installed is
+        // added, with its hooks off until the person allows them.
         let installed = self.library.installed_plugins();
         for plugin in &kit.plugins {
             let name = &plugin.name;
             let (plug, marketplace) = match &plugin.from {
                 PluginFrom::Repo { source, commit } => {
-                    report.wait(
-                        "plugin",
-                        name,
-                        format!(
-                            "this Sage cannot fetch a plugin from a repository yet: {source} at {}",
-                            commit.get(..7).unwrap_or(commit)
-                        ),
-                    );
+                    let key = fetch_key(name);
+                    let label = repo_label(source, commit);
+                    let github = parse_link(source).is_ok_and(|link| link.at == LinkAt::Head);
+                    if !github {
+                        report.wait("plugin", name, format!("{GITHUB_ONLY}: {label}"));
+                        continue;
+                    }
+                    if !allowed(key.clone()) {
+                        report.wait(
+                            "plugin",
+                            name,
+                            format!(
+                                "it is downloaded from {label} and checked first; allow {key} \
+                                 to add it"
+                            ),
+                        );
+                        continue;
+                    }
+                    // Only a plugin this kit installed is replaced; whatever else has the name
+                    // is the person's own and is left as it is, with no request made.
+                    let existing = self
+                        .store
+                        .find_library_item(LibraryKind::Plugin, name)
+                        .await?;
+                    let replace = match existing {
+                        Some(item)
+                            if mine(&items, "plugin", name).as_deref()
+                                == Some(item.id.as_str()) =>
+                        {
+                            Some(item.id)
+                        }
+                        Some(_) => {
+                            report.skip("plugin", name, TAKEN);
+                            continue;
+                        }
+                        None => None,
+                    };
+                    match self
+                        .repos
+                        .add_pinned(name, source, commit, replace.as_deref())
+                        .await
+                    {
+                        Ok(pinned) => {
+                            let hooks_off = matches!(
+                                &pinned.item.config,
+                                LibraryConfig::Plugin(config) if !config.run_hooks
+                            );
+                            if replace.is_none() {
+                                items.retain(|i| !(i.kind == "plugin" && &i.name == name));
+                                items.push(KitItem {
+                                    kind: "plugin".into(),
+                                    name: name.clone(),
+                                    id: pinned.item.id,
+                                });
+                            }
+                            let mut why = match pinned.warnings {
+                                0 => "checked, no warnings".to_string(),
+                                1 => "1 warning; see View check".to_string(),
+                                n => format!("{n} warnings; see View check"),
+                            };
+                            if plugin.hooks && hooks_off {
+                                why.push_str(
+                                    ". Its hooks are off; switch them on in the Library after \
+                                     you have read the check",
+                                );
+                            }
+                            report.done_with("plugin", name, why);
+                        }
+                        Err(Error::Invalid(why)) if why == GITHUB_ONLY => {
+                            report.wait("plugin", name, format!("{GITHUB_ONLY}: {label}"))
+                        }
+                        Err(e) => report.skip("plugin", name, crate::fetch::service::text_of(e)),
+                    }
                     continue;
                 }
                 PluginFrom::Marketplace {
@@ -3066,6 +3229,7 @@ impl Runtime {
             });
             match self.library.add(name, config, None).await {
                 Ok(item) => {
+                    items.retain(|i| !(i.kind == "plugin" && &i.name == name));
                     items.push(KitItem {
                         kind: "plugin".into(),
                         name: name.clone(),

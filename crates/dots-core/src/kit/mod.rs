@@ -6,7 +6,7 @@
 mod agent;
 mod frontmatter;
 mod installed;
-mod plugin;
+pub(crate) mod plugin;
 mod run_dirs;
 mod skill;
 

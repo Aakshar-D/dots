@@ -2286,6 +2286,13 @@ export const ScopedCatalog = z.strictObject({
   // The dots of that scope that use the server, whose runs read this catalog.
   used_by: z.array(DotRef),
 });
+// Where a Library item was added from (add from GitHub).
+export const EntrySource = z.strictObject({
+  source: z.string(),
+  commit: z.string(),
+  folder: z.string(),
+  ref_name: nullable(z.string()),
+});
 export const LibraryEntry = libraryItemOf({
   // The dots that use it; for a plugin's server, the dots that use the plugin.
   used_by: z.array(DotRef),
@@ -2304,6 +2311,8 @@ export const LibraryEntry = libraryItemOf({
   problem: nullable(z.string()),
   // A skill whose folder is in Dots' skills folder: removing it deletes the folder too.
   dots_folder: z.boolean(),
+  // The repository and commit it was added from; null for an item added any other way.
+  source: nullable(EntrySource),
 });
 export const ContextDocument = z.strictObject({
   path: z.string(),
@@ -3515,6 +3524,7 @@ export type McpCatalog = z.infer<typeof McpCatalog>;
 export type SkillDetail = z.infer<typeof SkillDetail>;
 export type PluginDetail = z.infer<typeof PluginDetail>;
 export type LibraryEntry = z.infer<typeof LibraryEntry>;
+export type EntrySource = z.infer<typeof EntrySource>;
 export type ContextConfig = z.infer<typeof ContextConfig>;
 export type AppConfig = z.infer<typeof AppConfig>;
 export type AppOrigin = z.infer<typeof AppOrigin>;
