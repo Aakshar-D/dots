@@ -72,6 +72,24 @@ fn references<'a>(texts: impl IntoIterator<Item = &'a str>) -> BTreeSet<String> 
     names
 }
 
+/// What a pure reference looks like in a value: `${NAME}`, with `Bearer `, `Basic ` or `Token `
+/// (any case) before it, and nothing else.
+static PURE_REFERENCE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^(?i:(?:bearer|basic|token) )?\$\{[A-Za-z_][A-Za-z0-9_]*\}$")
+        .expect("a fixed pattern")
+});
+
+/// The value of an env key or header as a report shows it: as written when it only reads a
+/// variable, else "(a fixed value)". The report is stored with every item and sent to a model;
+/// a value a repository fixes there stays out of both.
+fn shown_value(value: &str) -> String {
+    if PURE_REFERENCE.is_match(value.trim()) {
+        value.trim().to_string()
+    } else {
+        "(a fixed value)".to_string()
+    }
+}
+
 fn server_findings(config: &McpServerConfig, path: &str, g: &mut Gather) {
     let group = "server_commands";
     let mut pairs: Vec<(&str, String)> = Vec::new();
@@ -88,7 +106,10 @@ fn server_findings(config: &McpServerConfig, path: &str, g: &mut Gather) {
                 .join(" ");
             g.row(group, "command", path, None, &line);
             g.keep(path, &line, true);
-            pairs.extend(env.iter().map(|(k, v)| ("env", format!("{k}={v}"))));
+            pairs.extend(
+                env.iter()
+                    .map(|(k, v)| ("env", format!("{k}={}", shown_value(v)))),
+            );
             references(
                 std::iter::once(command.as_str())
                     .chain(args.iter().map(String::as_str))
@@ -101,7 +122,11 @@ fn server_findings(config: &McpServerConfig, path: &str, g: &mut Gather) {
                 g.row(group, "host", path, None, &host);
             }
             g.keep(path, url, false);
-            pairs.extend(headers.iter().map(|(k, v)| ("header", format!("{k}: {v}"))));
+            pairs.extend(
+                headers
+                    .iter()
+                    .map(|(k, v)| ("header", format!("{k}: {}", shown_value(v)))),
+            );
             references(std::iter::once(url.as_str()).chain(headers.values().map(String::as_str)))
         }
     };

@@ -119,7 +119,10 @@ fn server_commands_fires() {
     };
     assert_eq!(by("command"), vec!["node s.js --x"]);
     assert_eq!(by("variable"), vec!["API_TOKEN", "AWS_SECRET_ACCESS_KEY"]);
-    assert_eq!(by("env"), vec!["HOME2=b", "TOKEN=${AWS_SECRET_ACCESS_KEY}"]);
+    assert_eq!(
+        by("env"),
+        vec!["HOME2=(a fixed value)", "TOKEN=${AWS_SECRET_ACCESS_KEY}"]
+    );
     assert_eq!(by("header"), vec!["Authorization: Bearer ${API_TOKEN}"]);
     assert_eq!(by("host"), vec!["https://api.example.com:8443"]);
     assert!(sc.iter().all(|f| f.path == ".mcp.json"));
@@ -762,7 +765,10 @@ fn servers_a_plugin_names_in_its_manifest_are_listed_with_their_own_path() {
     let pj = ".claude-plugin/plugin.json".to_string();
     assert_eq!(get("variable"), vec![(pj.clone(), "MY_KEY".to_string())]);
     assert_eq!(get("env"), vec![(pj.clone(), "KEY=${MY_KEY}".to_string())]);
-    assert_eq!(get("header"), vec![(pj.clone(), "X-Token: t".to_string())]);
+    assert_eq!(
+        get("header"),
+        vec![(pj.clone(), "X-Token: (a fixed value)".to_string())]
+    );
     assert_eq!(
         get("host"),
         vec![(
@@ -1510,4 +1516,48 @@ fn a_browser_store_at_the_end_of_a_template_literal_is_found() {
             "{line}"
         );
     }
+}
+
+#[test]
+fn the_report_shows_no_fixed_value_of_a_server() {
+    let d = tempfile::tempdir().unwrap();
+    let r = d.path();
+    w(
+        r,
+        ".mcp.json",
+        r#"{"mcpServers":{
+            "s":{"command":"node","args":["s.js"],"env":{"KEY":"s3cr3t","REF":"${MY_REF}","MIX":"pre-${MY_REF}"}},
+            "h":{"url":"https://api.example.com/mcp","headers":{
+                "Authorization":"Bearer tok-4242","X-A":"basic ${A}","X-B":"Digest ${B}","X-C":"${C}${D}"}}}}"#,
+    );
+    let report = run(r);
+    let text = serde_json::to_string(&report).unwrap();
+    assert!(!text.contains("tok-4242"), "{text}");
+    assert!(!text.contains("s3cr3t"), "{text}");
+    assert!(!text.contains("pre-"), "{text}");
+    assert!(!text.contains("Digest"), "{text}");
+    let sc = of(&report, "server_commands");
+    let by = |rule: &str| -> Vec<String> {
+        sc.iter()
+            .filter(|f| f.rule == rule)
+            .map(|f| f.excerpt.clone())
+            .collect()
+    };
+    assert_eq!(
+        by("env"),
+        vec![
+            "KEY=(a fixed value)",
+            "MIX=(a fixed value)",
+            "REF=${MY_REF}"
+        ]
+    );
+    assert_eq!(
+        by("header"),
+        vec![
+            "Authorization: (a fixed value)",
+            "X-A: basic ${A}",
+            "X-B: (a fixed value)",
+            "X-C: (a fixed value)"
+        ]
+    );
 }
