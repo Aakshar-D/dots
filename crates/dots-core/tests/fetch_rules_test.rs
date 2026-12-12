@@ -126,7 +126,17 @@ fn server_commands_fires() {
     assert_eq!(by("header"), vec!["Authorization: Bearer ${API_TOKEN}"]);
     assert_eq!(by("host"), vec!["https://api.example.com:8443"]);
     assert!(sc.iter().all(|f| f.path == ".mcp.json"));
-    assert!(!format!("{report:?}").contains(r.to_string_lossy().as_ref()));
+    // The folder is in none of the report's text: as JSON writes it (`\\` doubled), and with
+    // `/` for `\`.
+    let json = serde_json::to_string(&report).unwrap();
+    let root = r.to_string_lossy().into_owned();
+    for spelled in [
+        root.clone(),
+        root.replace('\\', "/"),
+        root.replace('\\', "\\\\"),
+    ] {
+        assert!(!json.contains(&spelled), "{spelled} is in {json}");
+    }
 }
 
 #[test]

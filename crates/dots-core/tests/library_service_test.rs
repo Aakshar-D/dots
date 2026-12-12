@@ -1113,17 +1113,19 @@ async fn a_copy_reached_through_a_link_is_never_deleted() {
     let target = dir.path().join("target");
     write(&target.join("a.md"), "x");
     let link = fetched.join("link");
-    if !make_dir_link(&target, &link) {
-        eprintln!("skipped the link case: this account may not create links");
-        return;
-    }
+    // A junction needs no right of its own on Windows, and a symlink none on Unix: the link is
+    // made, or the test fails.
+    assert!(make_dir_link(&target, &link), "the link was not made");
+    assert!(link.join("a.md").is_file(), "the link does not reach the target");
     let id = sourced(&store, "a", &target, &link).await;
     // A path that goes through the link to a folder below it.
     write(&target.join("sub").join("b.md"), "x");
     let id2 = sourced(&store, "b", &target, &link.join("sub")).await;
     let svc = service(&store, &bus).with_fetched_dir(fetched);
-    svc.remove(&id, false).await.unwrap();
+    // The path through the link first: while the link stands, deleting it would reach the
+    // target's own files.
     svc.remove(&id2, false).await.unwrap();
+    svc.remove(&id, false).await.unwrap();
     assert!(target.join("a.md").exists());
     assert!(target.join("sub").join("b.md").exists());
 }

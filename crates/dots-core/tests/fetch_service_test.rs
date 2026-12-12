@@ -1408,14 +1408,26 @@ async fn nothing_from_the_repository_runs() {
     let offer = rig.read("house-tools").await;
     let picks = [pick("plugin:", "house-tools")];
     rig.repos.question(&offer.id, &picks).unwrap();
-    rig.repos
+    let added = rig
+        .repos
         .add(&offer.id, &picks, &answer(&offer))
         .await
         .unwrap();
-    for spy in &spies {
+    // The plugin, with its hook, its server and its package script, is in the Library.
+    assert_eq!(added.items.len(), 1, "{:?}", added.not_added);
+    assert!(added.not_added.is_empty(), "{:?}", added.not_added);
+    let copy = rig.copy_path(COPY);
+    assert!(std::path::Path::new(&copy).join("hooks/hooks.json").is_file());
+    assert!(std::path::Path::new(&copy).join("package.json").is_file());
+    // A spy writes its files as soon as it starts: give anything started the time to show.
+    let started = |spy: &FakeMcp| {
         let dir = spy.script().parent().unwrap().to_path_buf();
-        assert!(!dir.join("alive").exists(), "something was started");
-        assert!(!dir.join("log.jsonl").exists(), "something was started");
+        dir.join("alive").exists() || dir.join("log.jsonl").exists()
+    };
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    while std::time::Instant::now() < until {
+        assert!(!spies.iter().any(started), "something was started");
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     }
 }
 
