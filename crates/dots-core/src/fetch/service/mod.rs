@@ -23,7 +23,7 @@ pub use self::pinned::{Pinned, GITHUB_ONLY};
 pub use self::question::{AddQuestion, Fixed, Send};
 pub use self::update::UpdateOffer;
 use crate::engine::claude::once::OnceRunner;
-use crate::fetch::found::{find, server_config, CannotAdd, Found, FoundKind};
+use crate::fetch::found::{find, CannotAdd, Found, FoundKind, ServerFiles};
 use crate::fetch::review::{review as ask_model, ReviewNote};
 use crate::fetch::unpack::{unpack, Limits};
 use crate::fetch::{check, parse_link, Findings, GitHub, Report, Resolved};
@@ -433,11 +433,20 @@ impl Repos {
         let _copies = self.library.fetched_copies.lock().await;
         let (copy_dir, copy_path) = self.copy_of(offer);
         let made = self.ensure_copy(offer, &copy_dir, &copy_path).await?;
+        let files = Arc::new(ServerFiles::new(&copy_dir));
 
         let mut items = Vec::new();
         for (pick, found) in &wanted {
             let one = self
-                .add_one(offer, pick, found, &copy_dir, &copy_path, &report_json)
+                .add_one(
+                    offer,
+                    pick,
+                    found,
+                    &copy_dir,
+                    &copy_path,
+                    &files,
+                    &report_json,
+                )
                 .await;
             match one {
                 Ok(item) => items.push(item),
@@ -524,13 +533,15 @@ impl Repos {
 
     /// What the Library is given for `found` read from the copy: a plugin at its folder in the
     /// copy with no hooks, a server with its paths inside the copy. A plugin or server that
-    /// would point outside the copy is refused. `name` is the Library name of the item.
+    /// would point outside the copy is refused. `name` is the Library name of the item; `files`
+    /// are the server files of the copy, shared by every item of one call.
     async fn new_config(
         &self,
         found: &Found,
         name: &str,
         copy_dir: &Path,
         copy_path: &str,
+        files: &Arc<ServerFiles>,
     ) -> Result<LibraryConfig> {
         let outside = || Error::Invalid(OUTSIDE.into());
         match found.kind {
@@ -566,9 +577,10 @@ impl Repos {
                 }))
             }
             FoundKind::Server => {
-                let (key, copy) = (found.key.clone(), copy_dir.to_path_buf());
+                let (key, copy, files) =
+                    (found.key.clone(), copy_dir.to_path_buf(), Arc::clone(files));
                 let config: McpServerConfig =
-                    tokio::task::spawn_blocking(move || server_config(&copy, &key, &copy))
+                    tokio::task::spawn_blocking(move || files.config(&key, &copy))
                         .await
                         .map_err(joined)?
                         .map_err(|e| match e {
@@ -586,6 +598,7 @@ impl Repos {
     }
 
     /// Adds one pick from the copy and records where it came from.
+    #[allow(clippy::too_many_arguments)]
     async fn add_one(
         &self,
         offer: &Offer,
@@ -593,10 +606,11 @@ impl Repos {
         found: &Found,
         copy_dir: &Path,
         copy_path: &str,
+        files: &Arc<ServerFiles>,
         report_json: &str,
     ) -> Result<LibraryItem> {
         let config = self
-            .new_config(found, &pick.name, copy_dir, copy_path)
+            .new_config(found, &pick.name, copy_dir, copy_path, files)
             .await?;
         // The Library's own add: its name rule, its literal secrets moved into Personal, a
         // plugin's servers made items of their own, and a server left unchecked.

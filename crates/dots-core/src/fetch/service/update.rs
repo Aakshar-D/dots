@@ -4,11 +4,12 @@
 //! to a new clean copy. Nothing of the repository runs, here or ever.
 
 use std::collections::HashSet;
+use std::sync::Arc;
 
 use serde::Serialize;
 
 use super::{text_of, Answer, Offer, RepoOffer, Repos, AGAIN};
-use crate::fetch::found::FoundKind;
+use crate::fetch::found::{FoundKind, ServerFiles};
 use crate::fetch::{parse_link, Finding, Report};
 use crate::kit::plugin::read_plugin;
 use crate::library::{LibraryConfig, LibraryItem, McpServerConfig};
@@ -216,12 +217,13 @@ impl Repos {
         let moving = siblings(self, &row).await?;
         let (copy_dir, copy_path) = self.copy_of(offer);
         let made = self.ensure_copy(offer, &copy_dir, &copy_path).await?;
+        let files = Arc::new(ServerFiles::new(&copy_dir));
 
         // Every item is looked at in the new copy before one is changed.
         let mut prepared: Vec<(ItemSource, LibraryItem, LibraryConfig)> = Vec::new();
         for (source, item) in moving {
             match self
-                .prepare(offer, &source, &item, &copy_dir, &copy_path)
+                .prepare(offer, &source, &item, &copy_dir, &copy_path, &files)
                 .await
             {
                 Ok(config) => prepared.push((source, item, config)),
@@ -299,7 +301,8 @@ impl Repos {
         }
     }
 
-    /// The config `item` would have in the new copy, or why it cannot move.
+    /// The config `item` would have in the new copy, or why it cannot move. `files` are the
+    /// server files of the new copy.
     pub(super) async fn prepare(
         &self,
         offer: &Offer,
@@ -307,6 +310,7 @@ impl Repos {
         item: &LibraryItem,
         copy_dir: &std::path::Path,
         copy_path: &str,
+        files: &Arc<ServerFiles>,
     ) -> Result<LibraryConfig> {
         let Some(found) = offer
             .findings
@@ -339,7 +343,7 @@ impl Repos {
         let cannot =
             |why: String| Error::Invalid(format!("{} cannot be updated: {why}", item.name));
         let config = self
-            .new_config(found, &item.name, copy_dir, copy_path)
+            .new_config(found, &item.name, copy_dir, copy_path, files)
             .await
             .map_err(|e| cannot(text_of(self.safe(e, &[(copy_dir, "the copy")]))))?;
         if let (FoundKind::Plugin, LibraryConfig::Plugin(plugin)) = (&found.kind, &config) {

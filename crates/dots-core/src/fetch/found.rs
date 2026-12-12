@@ -5,12 +5,15 @@
 //! the folder's own path or name, only names from the repository and paths relative to it.
 
 use std::collections::{BTreeMap, HashSet};
+use std::ffi::OsStr;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::fetch::unpack::name_problem;
 use crate::kit::plugin::{self, with_root};
 use crate::library::{check_name, LibraryConfig, LibraryKind, McpServerConfig};
 use crate::{Error, Result};
@@ -19,6 +22,10 @@ use crate::{Error, Result};
 pub const PLUGIN_MAX: u64 = 50 * 1024 * 1024;
 /// The most of one JSON file this module reads.
 const JSON_MAX: u64 = 1024 * 1024;
+/// The most servers read from one `.mcp.json` (or a manifest's `mcpServers`), entries read from
+/// one `marketplace.json`, and `cannot_add` rows listed. What is past a cap is counted in one
+/// last `cannot_add` row.
+pub const LIST_MAX: usize = 200;
 
 #[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug)]
 #[serde(rename_all = "snake_case")]
@@ -96,17 +103,44 @@ fn relative_parts(text: &str) -> std::result::Result<Vec<String>, &'static str> 
     Ok(parts)
 }
 
-/// `root` joined with `parts` when every step is a real folder (not a link) inside it.
-fn real_folder(root: &Path, parts: &[String]) -> Option<PathBuf> {
+/// Why a path is not taken as a folder of the repository.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NotFolder {
+    /// There is no such folder.
+    Missing,
+    /// A part is not written as the folder above lists it: `plug` or `Plug.` for `Plug` open the
+    /// one folder on Windows, and would give it a second key.
+    Misspelled,
+}
+
+/// `root` joined with `parts` when every step is a real folder (not a link) inside it, each
+/// part written exactly, byte for byte, as the folder above it lists it, and a name Windows
+/// reads as written (`unpack::name_problem`).
+fn real_folder(root: &Path, parts: &[String]) -> std::result::Result<PathBuf, NotFolder> {
     let mut path = root.to_path_buf();
     for part in parts {
+        if name_problem(part).is_some() {
+            return Err(NotFolder::Misspelled);
+        }
+        let listed = fs::read_dir(&path)
+            .map_err(|_| NotFolder::Missing)?
+            .flatten()
+            .any(|entry| entry.file_name() == OsStr::new(part));
+        if !listed {
+            // A name that opens all the same is another spelling of a folder that is there.
+            return Err(if fs::symlink_metadata(path.join(part)).is_ok() {
+                NotFolder::Misspelled
+            } else {
+                NotFolder::Missing
+            });
+        }
         path.push(part);
-        let meta = fs::symlink_metadata(&path).ok()?;
+        let meta = fs::symlink_metadata(&path).map_err(|_| NotFolder::Missing)?;
         if !meta.is_dir() {
-            return None;
+            return Err(NotFolder::Missing);
         }
     }
-    Some(path)
+    Ok(path)
 }
 
 /// The size of the regular files under `dir`; stops once it is over `PLUGIN_MAX`.
@@ -221,7 +255,7 @@ fn plugin_found(
     parts: &[String],
     fallback: &str,
 ) -> std::result::Result<Found, CannotAdd> {
-    let dir = real_folder(root, parts).unwrap_or_else(|| root.to_path_buf());
+    let dir = real_folder(root, parts).unwrap_or_else(|_| root.to_path_buf());
     let original = manifest_name(&dir).unwrap_or_else(|| fallback.to_string());
     let name = valid_name(LibraryKind::Plugin, &original);
     if folder_size(&dir) > PLUGIN_MAX {
@@ -243,6 +277,34 @@ fn plugin_found(
         }
         if meta.len() > JSON_MAX {
             return Err(cannot(&name, format!("its {label} is larger than 1 MB")));
+        }
+    }
+    // Every server of the plugin becomes a Library item of its own when it is added, so a
+    // plugin that lists more than the cap is not offered at all.
+    let manifest = read_capped(&dir.join(".claude-plugin").join("plugin.json"))
+        .ok()
+        .flatten();
+    let listed = [
+        (
+            ".mcp.json",
+            read_capped(&dir.join(".mcp.json")).ok().flatten(),
+        ),
+        (
+            "plugin.json",
+            manifest.and_then(|m| m.get("mcpServers").cloned()),
+        ),
+    ];
+    for (label, value) in listed {
+        let count = value
+            .as_ref()
+            .filter(|v| v.is_object())
+            .and_then(plugin::servers_object)
+            .map_or(0, |servers| servers.len());
+        if count > LIST_MAX {
+            return Err(cannot(
+                &name,
+                format!("its {label} lists more than {LIST_MAX} MCP servers"),
+            ));
         }
     }
     let info = plugin::read_plugin(&dir).map_err(|_| cannot(&name, "its folder cannot be read"))?;
@@ -278,8 +340,9 @@ fn is_plugin_folder(dir: &Path) -> bool {
             .any(|d| dir.join(d).is_dir())
 }
 
-fn marketplace(root: &Path, repo: &str, list: &[Value], out: &mut Findings) {
-    for entry in list {
+/// Reads the first `LIST_MAX` entries of `list`; returns how many were not read.
+fn marketplace(root: &Path, repo: &str, list: &[Value], out: &mut Findings) -> usize {
+    for entry in list.iter().take(LIST_MAX) {
         let entry_name = entry
             .get("name")
             .and_then(Value::as_str)
@@ -320,12 +383,25 @@ fn marketplace(root: &Path, repo: &str, list: &[Value], out: &mut Findings) {
                 continue;
             }
         };
-        if real_folder(root, &parts).is_none() {
-            out.cannot_add.push(cannot(
-                label,
-                format!("its source \"{text}\" is not a folder of this repository"),
-            ));
-            continue;
+        match real_folder(root, &parts) {
+            Ok(_) => {}
+            Err(NotFolder::Missing) => {
+                out.cannot_add.push(cannot(
+                    label,
+                    format!("its source \"{text}\" is not a folder of this repository"),
+                ));
+                continue;
+            }
+            Err(NotFolder::Misspelled) => {
+                out.cannot_add.push(cannot(
+                    label,
+                    format!(
+                        "its source \"{text}\": its folder name is not spelled as in the \
+                         repository"
+                    ),
+                ));
+                continue;
+            }
         }
         let fallback = entry_name
             .map(String::from)
@@ -340,6 +416,7 @@ fn marketplace(root: &Path, repo: &str, list: &[Value], out: &mut Findings) {
             Err(c) => out.cannot_add.push(c),
         }
     }
+    list.len().saturating_sub(LIST_MAX)
 }
 
 // ---- servers ----
@@ -365,21 +442,22 @@ fn runs_from_registry(config: &McpServerConfig) -> bool {
     }
 }
 
-fn mcp_json_servers(root: &Path, out: &mut Findings) {
+/// Reads the first `LIST_MAX` servers of a bare `.mcp.json`; returns how many were not read.
+fn mcp_json_servers(root: &Path, out: &mut Findings) -> usize {
     let value = match read_capped(&root.join(".mcp.json")) {
         Ok(Some(v)) => v,
-        Ok(None) => return,
+        Ok(None) => return 0,
         Err(e) => {
             out.cannot_add.push(cannot(".mcp.json", e));
-            return;
+            return 0;
         }
     };
     let Some(map) = plugin::servers_object(&value) else {
         out.cannot_add
             .push(cannot(".mcp.json", "it is not an object"));
-        return;
+        return 0;
     };
-    for (server, entry) in map {
+    for (server, entry) in map.iter().take(LIST_MAX) {
         match plugin::server_config(entry) {
             Ok(config) => out.found.push(Found {
                 key: format!("server:.mcp.json#{server}"),
@@ -396,6 +474,7 @@ fn mcp_json_servers(root: &Path, out: &mut Findings) {
             Err(e) => out.cannot_add.push(cannot(server, e)),
         }
     }
+    map.len().saturating_sub(LIST_MAX)
 }
 
 fn safe_token(text: &str) -> bool {
@@ -581,14 +660,19 @@ fn server_json(root: &Path, out: &mut Findings) {
 /// What the unpacked folder `root` can add. `repo` is the repository's name, the proposed name
 /// of a plugin at the root that has no manifest name. Order: `marketplace.json`'s entries, else
 /// a plugin at the root, else a bare `.mcp.json`; a registry `server.json` besides any of them.
+/// At most `LIST_MAX` marketplace entries or servers are read and `LIST_MAX` rows of
+/// `cannot_add` listed; one last row counts the rest ("and N more were not read").
 pub fn find(root: &Path, repo: &str) -> Findings {
     let mut out = Findings::default();
     let mut listed = false;
+    let mut not_read = 0;
+    let mut list_name = ".mcp.json";
     match read_capped(&root.join(".claude-plugin").join("marketplace.json")) {
         Ok(Some(v)) => match v.get("plugins").and_then(Value::as_array) {
             Some(list) => {
-                marketplace(root, repo, list, &mut out);
+                not_read += marketplace(root, repo, list, &mut out);
                 listed = true;
+                list_name = "marketplace.json";
             }
             None => out
                 .cannot_add
@@ -604,10 +688,20 @@ pub fn find(root: &Path, repo: &str) -> Findings {
                 Err(c) => out.cannot_add.push(c),
             }
         } else {
-            mcp_json_servers(root, &mut out);
+            not_read += mcp_json_servers(root, &mut out);
         }
     }
     server_json(root, &mut out);
+    if out.cannot_add.len() > LIST_MAX {
+        not_read += out.cannot_add.len() - LIST_MAX;
+        out.cannot_add.truncate(LIST_MAX);
+    }
+    if not_read > 0 {
+        out.cannot_add.push(cannot(
+            list_name,
+            format!("and {not_read} more were not read"),
+        ));
+    }
     out
 }
 
@@ -792,42 +886,70 @@ fn is_file(path: &Path) -> bool {
     fs::symlink_metadata(path).is_ok_and(|m| m.is_file())
 }
 
+/// The server files at the root of a folder, each read and parsed at most once, when a server
+/// of it is first asked for: a caller that looks at many servers reads a 1 MiB `.mcp.json` once,
+/// not once a server.
+pub struct ServerFiles {
+    root: PathBuf,
+    mcp: OnceLock<Option<Value>>,
+    registry: OnceLock<Option<Value>>,
+}
+
+impl ServerFiles {
+    /// Nothing is read yet.
+    pub fn new(root: &Path) -> ServerFiles {
+        ServerFiles {
+            root: root.to_path_buf(),
+            mcp: OnceLock::new(),
+            registry: OnceLock::new(),
+        }
+    }
+
+    fn file<'a>(&'a self, cell: &'a OnceLock<Option<Value>>, name: &str) -> Option<&'a Value> {
+        cell.get_or_init(|| read_capped(&self.root.join(name)).ok().flatten())
+            .as_ref()
+    }
+
+    /// As `server_config`, from the files of this folder.
+    pub fn config(&self, key: &str, copy: &Path) -> Result<McpServerConfig> {
+        let root = self.root.as_path();
+        let not_found = || Error::NotFound(format!("{key} is not in this repository"));
+        let (file, name) = key
+            .strip_prefix("server:")
+            .and_then(|k| k.split_once('#'))
+            .ok_or_else(|| Error::Invalid(format!("{key} is not a server")))?;
+        match file {
+            "server.json" => {
+                let value = self
+                    .file(&self.registry, "server.json")
+                    .ok_or_else(not_found)?;
+                match registry_server(value) {
+                    Ok((n, config, _)) if n == name => Ok(config),
+                    _ => Err(not_found()),
+                }
+            }
+            ".mcp.json" => {
+                let value = self.file(&self.mcp, ".mcp.json").ok_or_else(not_found)?;
+                let entry = plugin::servers_object(value)
+                    .and_then(|m| m.get(name))
+                    .ok_or_else(not_found)?;
+                let copy_text = copy.to_string_lossy();
+                let config = plugin::server_config(&with_root(entry, &copy_text))
+                    .map_err(|e| Error::Invalid(format!("server {name}: {e}")))?;
+                place(root, copy, config)
+            }
+            _ => Err(not_found()),
+        }
+    }
+}
+
 /// The config of the server `key` names, read again from `root`, for the folder `copy` it will
 /// run from: `${CLAUDE_PLUGIN_ROOT}` is `copy`; a relative file the server starts from `root`
 /// makes `copy` its folder. `NotFound` when the key or the server is not there, `Invalid` for
-/// a folder of its own that is absolute or leaves `copy`.
+/// a folder of its own that is absolute or leaves `copy`. It reads the server's file each time;
+/// a caller that asks for many servers keeps one `ServerFiles`.
 pub fn server_config(root: &Path, key: &str, copy: &Path) -> Result<McpServerConfig> {
-    let not_found = || Error::NotFound(format!("{key} is not in this repository"));
-    let (file, name) = key
-        .strip_prefix("server:")
-        .and_then(|k| k.split_once('#'))
-        .ok_or_else(|| Error::Invalid(format!("{key} is not a server")))?;
-    match file {
-        "server.json" => {
-            let value = read_capped(&root.join("server.json"))
-                .ok()
-                .flatten()
-                .ok_or_else(not_found)?;
-            match registry_server(&value) {
-                Ok((n, config, _)) if n == name => Ok(config),
-                _ => Err(not_found()),
-            }
-        }
-        ".mcp.json" => {
-            let value = read_capped(&root.join(".mcp.json"))
-                .ok()
-                .flatten()
-                .ok_or_else(not_found)?;
-            let entry = plugin::servers_object(&value)
-                .and_then(|m| m.get(name))
-                .ok_or_else(not_found)?;
-            let copy_text = copy.to_string_lossy();
-            let config = plugin::server_config(&with_root(entry, &copy_text))
-                .map_err(|e| Error::Invalid(format!("server {name}: {e}")))?;
-            place(root, copy, config)
-        }
-        _ => Err(not_found()),
-    }
+    ServerFiles::new(root).config(key, copy)
 }
 
 fn place(root: &Path, copy: &Path, config: McpServerConfig) -> Result<McpServerConfig> {

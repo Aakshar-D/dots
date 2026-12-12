@@ -7,7 +7,7 @@ use std::path::Path;
 use serde::Serialize;
 
 use super::{Offer, Pick};
-use crate::fetch::found::{server_config, Found, FoundKind};
+use crate::fetch::found::{Found, FoundKind, ServerFiles};
 use crate::fetch::GROUPS;
 use crate::kit::plugin::read_plugin;
 use crate::library::{http_origin, LibraryKind, McpServerConfig};
@@ -102,9 +102,15 @@ fn command_line(config: &McpServerConfig, root: &str) -> Option<Vec<String>> {
 }
 
 /// The servers `pick` of `found` would add, as (name, config, folder shown as the root).
-fn servers_of(offer: &Offer, pick: &Pick, found: &Found) -> Vec<(String, McpServerConfig, String)> {
+/// `files` are the server files of the offer's holding folder.
+fn servers_of(
+    offer: &Offer,
+    files: &ServerFiles,
+    pick: &Pick,
+    found: &Found,
+) -> Vec<(String, McpServerConfig, String)> {
     match found.kind {
-        FoundKind::Server => match server_config(&offer.holding, &found.key, Path::new(ROOT)) {
+        FoundKind::Server => match files.config(&found.key, Path::new(ROOT)) {
             Ok(config) => vec![(pick.name.clone(), config, ROOT.to_string())],
             Err(_) => Vec::new(),
         },
@@ -132,6 +138,7 @@ pub(super) fn build(offer: &Offer, picks: &[Pick]) -> AddQuestion {
     let mut commands = Vec::new();
     let mut sends = Vec::new();
     let mut fixed = Vec::new();
+    let files = ServerFiles::new(&offer.holding);
     for pick in picks {
         let Some(found) = offer.findings.found.iter().find(|f| f.key == pick.key) else {
             continue;
@@ -141,7 +148,7 @@ pub(super) fn build(offer: &Offer, picks: &[Pick]) -> AddQuestion {
             FoundKind::Server => LibraryKind::McpServer,
         };
         adds.push(format!("{} {}", kind.label(), pick.name));
-        for (name, config, root) in servers_of(offer, pick, found) {
+        for (name, config, root) in servers_of(offer, &files, pick, found) {
             let names = fixed_names(&config, &root);
             if !names.is_empty() {
                 fixed.push(Fixed {

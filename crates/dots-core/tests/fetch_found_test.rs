@@ -653,3 +653,144 @@ fn notes_on_hook_paths_outside_the_plugin_are_once_each_clipped_and_within_200()
         vec![(".claude-plugin/plugin.json".to_string(), 52)]
     );
 }
+
+// ---- bounds on what one file can offer ----
+
+/// An `.mcp.json` of about 1 MiB holding `n` tiny servers: `{"s0":{"command":"x"},...}`.
+fn tiny_servers(n: usize) -> String {
+    let mut text = String::from("{");
+    for i in 0..n {
+        if i > 0 {
+            text.push(',');
+        }
+        text.push_str(&format!(r#""s{i}":{{"command":"x"}}"#));
+    }
+    text.push('}');
+    text
+}
+
+#[test]
+fn a_big_mcp_json_offers_at_most_200_servers_and_is_read_quickly() {
+    let d = tempfile::tempdir().unwrap();
+    let r = d.path();
+    // Just under 1 MiB: the file is read, every server in it is valid.
+    let mut n = 40_000;
+    while tiny_servers(n + 1000).len() < 1024 * 1024 {
+        n += 1000;
+    }
+    let text = tiny_servers(n);
+    assert!(text.len() <= 1024 * 1024);
+    w(r, ".mcp.json", &text);
+    let started = std::time::Instant::now();
+    let f = find(r, "repo");
+    assert_eq!(f.found.len(), 200, "found {}", f.found.len());
+    assert_eq!(f.cannot_add.len(), 1, "{:?}", &f.cannot_add[..3]);
+    assert_eq!(f.cannot_add[0].name, ".mcp.json");
+    assert_eq!(
+        f.cannot_add[0].why,
+        format!("and {} more were not read", n - 200)
+    );
+    let unpacked = dots_core::fetch::unpack::Unpacked {
+        files: 1,
+        bytes: text.len() as u64,
+        blocks: Vec::new(),
+    };
+    let report = dots_core::fetch::check(r, &"a".repeat(40), &unpacked, &f);
+    assert!(report.warnings.len() <= 500);
+    let took = started.elapsed();
+    assert!(took.as_secs() < 20, "find and check took {took:?}");
+}
+
+#[test]
+fn a_plugin_with_more_than_200_servers_cannot_be_added() {
+    for (n, offered) in [(200, true), (201, false)] {
+        let d = tempfile::tempdir().unwrap();
+        let r = d.path();
+        w(r, ".claude-plugin/plugin.json", r#"{"name":"p"}"#);
+        w(r, ".mcp.json", &tiny_servers(n));
+        let f = find(r, "repo");
+        assert_eq!(f.found.len() == 1, offered, "{n}: {:?}", f.cannot_add);
+        if !offered {
+            assert_eq!(f.cannot_add.len(), 1, "{:?}", f.cannot_add);
+            assert!(
+                f.cannot_add[0].why.contains("more than 200 MCP servers"),
+                "{:?}",
+                f.cannot_add
+            );
+        }
+        // The same in the manifest's `mcpServers`.
+        let d = tempfile::tempdir().unwrap();
+        let r = d.path();
+        let servers: serde_json::Value = serde_json::from_str(&tiny_servers(n)).unwrap();
+        w(
+            r,
+            ".claude-plugin/plugin.json",
+            &json!({"name": "p", "mcpServers": servers}).to_string(),
+        );
+        let f = find(r, "repo");
+        assert_eq!(f.found.len() == 1, offered, "{n}: {:?}", f.cannot_add);
+    }
+}
+
+#[test]
+fn a_marketplace_names_one_folder_in_one_spelling_only() {
+    let d = tempfile::tempdir().unwrap();
+    let r = d.path();
+    w(
+        r,
+        ".claude-plugin/marketplace.json",
+        &json!({"name":"m","plugins":[
+            {"name":"a","source":"./Plug"},
+            {"name":"b","source":"./plug"},
+            {"name":"c","source":"./Plug."},
+            {"name":"d","source":"./Plug "}
+        ]})
+        .to_string(),
+    );
+    skill(r, "Plug/skills/s", "s");
+    let f = find(r, "repo");
+    assert_eq!(keys(&f), vec!["plugin:Plug"], "{:?}", f.cannot_add);
+    let names: Vec<&str> = f.cannot_add.iter().map(|c| c.name.as_str()).collect();
+    assert_eq!(names, vec!["b", "c", "d"], "{:?}", f.cannot_add);
+    // On Windows all four open the one folder; only its own spelling is taken.
+    #[cfg(windows)]
+    for c in &f.cannot_add {
+        assert!(
+            c.why.contains("its folder name is not spelled as in the repository"),
+            "{c:?}"
+        );
+    }
+    // `Plug/...` opens `Plug` on Windows too.
+    let d = tempfile::tempdir().unwrap();
+    let r = d.path();
+    w(
+        r,
+        ".claude-plugin/marketplace.json",
+        r#"{"plugins":[{"name":"a","source":"./Plug"},{"name":"e","source":"Plug/..."}]}"#,
+    );
+    skill(r, "Plug/skills/s", "s");
+    let f = find(r, "repo");
+    assert_eq!(keys(&f), vec!["plugin:Plug"], "{:?}", f.cannot_add);
+    assert_eq!(f.cannot_add.len(), 1, "{:?}", f.cannot_add);
+}
+
+#[test]
+fn a_marketplace_of_5000_entries_is_read_to_200() {
+    let d = tempfile::tempdir().unwrap();
+    let r = d.path();
+    let entries: Vec<serde_json::Value> = (0..5000)
+        .map(|i| json!({"name": format!("p{i}"), "source": format!("./nope{i}")}))
+        .collect();
+    w(
+        r,
+        ".claude-plugin/marketplace.json",
+        &json!({"name": "m", "plugins": entries}).to_string(),
+    );
+    let f = find(r, "repo");
+    assert!(f.found.is_empty());
+    assert_eq!(f.cannot_add.len(), 201, "{}", f.cannot_add.len());
+    assert_eq!(f.cannot_add[199].name, "p199");
+    let last = f.cannot_add.last().unwrap();
+    assert_eq!(last.name, "marketplace.json");
+    assert_eq!(last.why, "and 4800 more were not read");
+}

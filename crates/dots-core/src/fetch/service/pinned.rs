@@ -7,10 +7,11 @@
 //! repository runs, and nothing is kept but the clean copy and the Library's rows.
 
 use std::path::Path;
+use std::sync::Arc;
 
 use super::update::copy_is_named;
 use super::{remove_entry, text_of, Answer, Offer, Pick, Repos};
-use crate::fetch::found::{Found, FoundKind};
+use crate::fetch::found::{Found, FoundKind, ServerFiles};
 use crate::fetch::{parse_link, Findings, LinkAt, RepoLink, Report, Resolved};
 use crate::library::{LibraryConfig, LibraryItem};
 use crate::store::ItemSource;
@@ -227,8 +228,17 @@ impl Repos {
             key: found.key.clone(),
             name: name.to_string(),
         };
+        let files = Arc::new(ServerFiles::new(&copy_dir));
         match self
-            .add_one(offer, &pick, found, &copy_dir, &copy_path, report_json)
+            .add_one(
+                offer,
+                &pick,
+                found,
+                &copy_dir,
+                &copy_path,
+                &files,
+                report_json,
+            )
             .await
         {
             Ok(item) => Ok(item),
@@ -273,8 +283,9 @@ impl Repos {
         next.item_key = found.key.clone();
         next.folder = String::new();
         next.ref_name = None;
+        let files = Arc::new(ServerFiles::new(&copy_dir));
         let config = match self
-            .prepare(offer, &next, &item, &copy_dir, &copy_path)
+            .prepare(offer, &next, &item, &copy_dir, &copy_path, &files)
             .await
         {
             Ok(config) => config,

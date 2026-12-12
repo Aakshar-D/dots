@@ -13,7 +13,7 @@ use serde_json::Value;
 use super::commands::{clip, Gather};
 use super::table::lines;
 use super::PLACEHOLDER;
-use crate::fetch::found::{hook_commands, server_config, Findings, FoundKind, COMMAND_CLIP};
+use crate::fetch::found::{hook_commands, Findings, FoundKind, ServerFiles, COMMAND_CLIP};
 use crate::kit::plugin;
 use crate::library::McpServerConfig;
 
@@ -232,6 +232,8 @@ pub(super) fn frontmatter_hooks(text: &str, keep: usize) -> (Vec<(u32, String)>,
 
 /// Hook and server findings of everything found, made and kept through `g`.
 pub(super) fn of_found(root: &Path, findings: &Findings, g: &mut Gather) {
+    // A bare `.mcp.json` is parsed once for all its servers.
+    let files = ServerFiles::new(root);
     for found in &findings.found {
         match found.kind {
             FoundKind::Plugin => {
@@ -282,7 +284,7 @@ pub(super) fn of_found(root: &Path, findings: &Findings, g: &mut Gather) {
                     .map(|(f, _)| f)
                     .unwrap_or("");
                 // The placeholder stands where the clean copy's folder will be.
-                if let Ok(config) = server_config(root, &found.key, Path::new(PLACEHOLDER)) {
+                if let Ok(config) = files.config(&found.key, Path::new(PLACEHOLDER)) {
                     server_findings(&config, file, g);
                 }
             }
