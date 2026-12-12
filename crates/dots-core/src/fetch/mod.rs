@@ -3,6 +3,7 @@ pub mod github;
 pub mod link;
 pub mod review;
 pub mod rules;
+pub mod service;
 pub mod unpack;
 
 use serde::{Deserialize, Serialize};
@@ -17,6 +18,9 @@ pub use review::{
     REVIEW_MAX,
 };
 pub use rules::{check, report_hash, GROUPS};
+pub use service::{
+    copy_name, AddQuestion, Added, Answer, Pick, RepoOffer, Repos, Send, MAX_OFFERS,
+};
 
 /// One thing the rule check found: a rule, the group it is shown under (`"block"` for a block),
 /// the path relative to the linked folder (with `/`), the line when there is one, and an excerpt.

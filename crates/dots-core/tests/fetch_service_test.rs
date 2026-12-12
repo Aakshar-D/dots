@@ -1,0 +1,1609 @@
+//! The service that reads a GitHub link into an offer, says what a yes would do, and on a yes
+//! makes a clean copy and adds the picked items to the Library. A fake GitHub serves archives
+//! built here; nothing reaches the network and nothing from an archive is run.
+
+mod common;
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+use common::fake_github::{tar_gz, Entry, FakeGitHub};
+use common::fake_mcp::{tool, FakeMcp};
+use common::temp_store;
+use dots_core::engine::claude::once::OnceRunner;
+use dots_core::events::new_bus;
+use dots_core::fetch::review::Verdict;
+use dots_core::fetch::service::{
+    copy_name, AddQuestion, Added, Answer, Pick, RepoOffer, Repos, Send, MAX_OFFERS,
+};
+use dots_core::fetch::{GitHub, GROUPS};
+use dots_core::library::{
+    CatalogStatus, LibraryConfig, LibraryKind, McpServerConfig, PluginConfig, PERSONAL_SCOPE,
+};
+use dots_core::library_service::LibraryService;
+use dots_core::store::Store;
+use dots_core::vault::Vault;
+use dots_core::Error;
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use tempfile::TempDir;
+use tokio_util::sync::CancellationToken;
+
+const SHA: &str = "1a2b3c4d5e6f1a2b3c4d5e6f1a2b3c4d5e6f1a2b";
+const SHA2: &str = "2b3c4d5e6f1a2b3c4d5e6f1a2b3c4d5e6f1a2b3c";
+const COPY: &str = "acme-house-tools-1a2b3c4d5e6f";
+const AGAIN: &str = "Read the link again.";
+
+struct Rig {
+    dir: TempDir,
+    store: Store,
+    library: LibraryService,
+    vault: Vault,
+    repos: Repos,
+    fake: FakeGitHub,
+    fetched: PathBuf,
+}
+
+fn fake_claude(dir: &Path, answer: &str) -> OnceRunner {
+    let script = json!([
+        {"emit": {"type": "system", "subtype": "init", "session_id": "$SESSION"}},
+        {"emit": {"type": "assistant", "message": {"content": [{"type": "text", "text": answer}]}}},
+        {"emit": {"type": "result", "subtype": "success", "is_error": false, "result": answer,
+                  "usage": {"input_tokens": 1, "output_tokens": 1}}},
+    ]);
+    let path = dir.join("claude-script.json");
+    std::fs::write(&path, script.to_string()).unwrap();
+    OnceRunner::new(
+        Some(PathBuf::from(env!("CARGO_BIN_EXE_fake-claude"))),
+        vec![
+            (
+                "FAKE_CLAUDE_SCRIPT".into(),
+                path.to_string_lossy().to_string(),
+            ),
+            (
+                "FAKE_CLAUDE_ARGS_OUT".into(),
+                dir.join("claude-args.json").to_string_lossy().to_string(),
+            ),
+        ],
+        dir.join("once"),
+        Duration::from_secs(30),
+        CancellationToken::new(),
+    )
+}
+
+impl Rig {
+    async fn new() -> Rig {
+        let (dir, store) = temp_store().await;
+        let fetched = dir.path().join("fetched");
+        let vault = Vault::in_memory(store.clone());
+        let library = LibraryService::new(store.clone(), new_bus())
+            .with_vault(vault.clone())
+            .with_fetched_dir(fetched.clone());
+        let fake = FakeGitHub::start().await;
+        let github = GitHub::at(&fake.api(), &fake.codeload());
+        let once = Arc::new(fake_claude(
+            dir.path(),
+            r#"{"verdict":"nothing_found","notes":[]}"#,
+        ));
+        let repos = Repos::new(
+            store.clone(),
+            library.clone(),
+            github,
+            once,
+            fetched.clone(),
+        );
+        Rig {
+            dir,
+            store,
+            library,
+            vault,
+            repos,
+            fake,
+            fetched,
+        }
+    }
+
+    /// `acme/<repo>` at `sha`, as its default branch `main`, holding `files`.
+    fn serve(&self, repo: &str, sha: &str, files: &[(&str, &str)]) {
+        let entries: Vec<Entry> = files
+            .iter()
+            .map(|(path, text)| Entry::File(path, text.as_bytes()))
+            .collect();
+        self.fake.repo("acme", repo, "main");
+        self.fake.branch("acme", repo, "main", sha);
+        self.fake.archive("acme", repo, sha, tar_gz(sha, &entries));
+    }
+
+    async fn read(&self, repo: &str) -> RepoOffer {
+        self.repos
+            .read(&format!("https://github.com/acme/{repo}"))
+            .await
+            .unwrap()
+    }
+
+    /// The names under `fetched`, sorted.
+    fn names(&self) -> Vec<String> {
+        let mut names: Vec<String> = match std::fs::read_dir(&self.fetched) {
+            Ok(read) => read
+                .flatten()
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .collect(),
+            Err(_) => Vec::new(),
+        };
+        names.sort();
+        names
+    }
+
+    fn holding(&self) -> Vec<String> {
+        self.names()
+            .into_iter()
+            .filter(|n| n.starts_with(".incoming-"))
+            .collect()
+    }
+
+    fn copies(&self) -> Vec<String> {
+        self.names()
+            .into_iter()
+            .filter(|n| !n.starts_with('.'))
+            .collect()
+    }
+
+    fn copy_path(&self, name: &str) -> String {
+        self.fetched.join(name).to_string_lossy().into_owned()
+    }
+
+    async fn items(&self) -> Vec<dots_core::library::LibraryItem> {
+        self.store.list_library_items().await.unwrap()
+    }
+
+    /// Whether `text` holds this rig's temp folder, in any spelling.
+    fn leaks(&self, text: &str) -> bool {
+        let root = self.dir.path().to_string_lossy().into_owned();
+        text.contains(&root)
+            || text.contains(&root.replace('\\', "/"))
+            || text.contains(&root.replace('\\', "\\\\"))
+    }
+}
+
+fn pick(key: &str, name: &str) -> Pick {
+    Pick {
+        key: key.into(),
+        name: name.into(),
+    }
+}
+
+fn answer(offer: &RepoOffer) -> Answer {
+    Answer {
+        commit: offer.commit.clone(),
+        report_hash: offer.report.hash.clone(),
+    }
+}
+
+fn not_found_text(e: Error) -> String {
+    match e {
+        Error::NotFound(m) => m,
+        other => panic!("expected NotFound, got {other:?}"),
+    }
+}
+
+const SKILL: &str = "---\nname: s\ndescription: Does a thing.\n---\nBody.\n";
+
+/// A plugin at the root with a skill, hooks and a server, and the files git leaves.
+fn plugin_files() -> Vec<(&'static str, &'static str)> {
+    vec![
+        (".claude-plugin/plugin.json", r#"{"name":"house-tools"}"#),
+        ("skills/s/SKILL.md", SKILL),
+        (
+            "hooks/hooks.json",
+            r#"{"hooks":{"PostToolUse":[{"hooks":[{"type":"command","command":"echo hi"}]}]}}"#,
+        ),
+        (
+            ".mcp.json",
+            r#"{"mcpServers":{"files":{"command":"node","args":["${CLAUDE_PLUGIN_ROOT}/srv.js"]}}}"#,
+        ),
+        ("srv.js", "console.log(1)\n"),
+        (".gitignore", "target\n"),
+        (".gitattributes", "* text=auto\n"),
+        (".gitmodules", "[submodule]\n"),
+        (".github/workflows/ci.yml", "on: push\n"),
+        ("sub/.gitignore", "x\n"),
+        ("sub/.github/note.md", "x\n"),
+        ("sub/keep.txt", "kept\n"),
+        ("README.md", "readme\n"),
+    ]
+}
+
+const MARKET: &str = r#"{"name":"m","plugins":[{"name":"house-search","source":"./plugins/search"},{"name":"house-mail","source":"./plugins/mail"}]}"#;
+
+fn market_files() -> Vec<(&'static str, &'static str)> {
+    vec![
+        (".claude-plugin/marketplace.json", MARKET),
+        (
+            "plugins/search/.claude-plugin/plugin.json",
+            r#"{"name":"house-search"}"#,
+        ),
+        ("plugins/search/skills/s/SKILL.md", SKILL),
+        (
+            "plugins/mail/.claude-plugin/plugin.json",
+            r#"{"name":"house-mail"}"#,
+        ),
+        ("plugins/mail/skills/s/SKILL.md", SKILL),
+    ]
+}
+
+const SEARCH: &str = "plugin:plugins/search";
+const MAIL: &str = "plugin:plugins/mail";
+
+const SERVERS: &str = r#"{"mcpServers":{
+  "one":{"command":"node","args":["${CLAUDE_PLUGIN_ROOT}/server.js","--flag"]},
+  "two":{"url":"https://api.acme.example/mcp","headers":{"Authorization":"Bearer ${ACME_TOKEN}"}}}}"#;
+
+fn server_files() -> Vec<(&'static str, &'static str)> {
+    vec![(".mcp.json", SERVERS), ("server.js", "console.log(1)\n")]
+}
+
+// ---- read ----
+
+#[tokio::test]
+async fn reading_a_link_gives_an_offer_and_runs_nothing() {
+    let rig = Rig::new().await;
+    rig.serve("house-tools", SHA, &plugin_files());
+    let offer = rig.read("house-tools").await;
+    assert_eq!(offer.source, "https://github.com/acme/house-tools");
+    assert_eq!(offer.commit, SHA);
+    assert_eq!(offer.folder, "");
+    assert_eq!(offer.ref_name.as_deref(), Some("main"));
+    assert_eq!(offer.found.len(), 1);
+    assert_eq!(offer.found[0].key, "plugin:");
+    assert_eq!(offer.found[0].name, "house-tools");
+    assert!(offer.cannot_add.is_empty());
+    assert!(offer.report.blocks.is_empty(), "{:?}", offer.report.blocks);
+    assert_eq!(offer.report.commit, SHA);
+    assert!(!offer.report.hash.is_empty());
+    // One holding folder, no archive left, no copy made, nothing in the Library.
+    assert_eq!(rig.names(), vec![format!(".incoming-{}", offer.id)]);
+    assert!(rig.items().await.is_empty());
+    assert!(rig.store.library_sources().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_fifth_offer_discards_the_oldest() {
+    let rig = Rig::new().await;
+    rig.serve("house-tools", SHA, &plugin_files());
+    let first = rig.read("house-tools").await;
+    let mut rest = Vec::new();
+    for _ in 1..MAX_OFFERS {
+        rest.push(rig.read("house-tools").await);
+    }
+    assert_eq!(rig.holding().len(), MAX_OFFERS);
+    let fifth = rig.read("house-tools").await;
+    assert_eq!(rig.holding().len(), MAX_OFFERS);
+    assert!(!rig.holding().contains(&format!(".incoming-{}", first.id)));
+    assert!(rig.holding().contains(&format!(".incoming-{}", fifth.id)));
+    assert_eq!(
+        not_found_text(rig.repos.question(&first.id, &[]).unwrap_err()),
+        AGAIN
+    );
+    let picks = [pick("plugin:", "house-tools")];
+    let refused = rig.repos.add(&first.id, &picks, &answer(&first)).await;
+    assert_eq!(not_found_text(refused.unwrap_err()), AGAIN);
+    // The others are still there.
+    assert!(rig.repos.question(&rest[0].id, &[]).is_ok());
+}
+
+#[tokio::test]
+async fn discard_deletes_the_holding_folder() {
+    let rig = Rig::new().await;
+    rig.serve("house-tools", SHA, &plugin_files());
+    let offer = rig.read("house-tools").await;
+    assert_eq!(rig.holding().len(), 1);
+    rig.repos.discard(&offer.id);
+    assert!(rig.holding().is_empty());
+    assert_eq!(
+        not_found_text(rig.repos.question(&offer.id, &[]).unwrap_err()),
+        AGAIN
+    );
+    // Discarding what is not there is not an error.
+    rig.repos.discard(&offer.id);
+    rig.repos.discard("nope");
+}
+
+#[tokio::test]
+async fn a_link_that_cannot_be_read_leaves_nothing() {
+    let rig = Rig::new().await;
+    rig.fake.repo("acme", "broken", "main");
+    rig.fake.branch("acme", "broken", "main", SHA);
+    rig.fake.archive("acme", "broken", SHA, vec![1, 2, 3]);
+    let err = rig
+        .repos
+        .read("https://github.com/acme/broken")
+        .await
+        .unwrap_err();
+    assert!(!rig.leaks(&err.to_string()), "{err}");
+    assert!(rig.names().is_empty(), "{:?}", rig.names());
+    // A link GitHub does not know.
+    let err = rig
+        .repos
+        .read("https://github.com/acme/missing")
+        .await
+        .unwrap_err();
+    assert!(!rig.leaks(&err.to_string()));
+    assert!(rig.names().is_empty());
+    // Not a GitHub link at all.
+    assert!(rig.repos.read("https://example.com/a/b").await.is_err());
+}
+
+// ---- the yes ----
+
+#[tokio::test]
+async fn add_is_refused_for_another_commit_or_hash() {
+    let rig = Rig::new().await;
+    rig.serve("house-tools", SHA, &plugin_files());
+    let offer = rig.read("house-tools").await;
+    let picks = [pick("plugin:", "house-tools")];
+    let wrong = [
+        Answer {
+            commit: SHA2.into(),
+            report_hash: offer.report.hash.clone(),
+        },
+        Answer {
+            commit: offer.commit.clone(),
+            report_hash: format!("{}0", offer.report.hash),
+        },
+        // Compared in full and by case.
+        Answer {
+            commit: offer.commit.to_uppercase(),
+            report_hash: offer.report.hash.clone(),
+        },
+        Answer {
+            commit: offer.commit.clone(),
+            report_hash: offer.report.hash.to_uppercase(),
+        },
+        Answer {
+            commit: offer.commit[..12].to_string(),
+            report_hash: offer.report.hash.clone(),
+        },
+    ];
+    for bad in &wrong {
+        let err = rig.repos.add(&offer.id, &picks, bad).await.unwrap_err();
+        assert!(matches!(err, Error::Conflict(_)), "{err:?}");
+        assert!(!rig.leaks(&err.to_string()));
+    }
+    assert!(rig.items().await.is_empty());
+    assert!(rig.copies().is_empty());
+    // The offer was kept: the right answer still works.
+    let added = rig
+        .repos
+        .add(&offer.id, &picks, &answer(&offer))
+        .await
+        .unwrap();
+    assert_eq!(added.items.len(), 1);
+}
+
+#[tokio::test]
+async fn add_is_refused_while_a_block_stands() {
+    let rig = Rig::new().await;
+    rig.serve("empty", SHA, &[("README.md", "nothing here\n")]);
+    let offer = rig.read("empty").await;
+    assert!(!offer.report.blocks.is_empty());
+    let err = rig
+        .repos
+        .add(&offer.id, &[pick("plugin:", "x")], &answer(&offer))
+        .await
+        .unwrap_err();
+    let Error::Invalid(message) = err else {
+        panic!("expected Invalid")
+    };
+    assert!(
+        message.contains("Nothing to add was found"),
+        "the first block is named: {message}"
+    );
+    assert!(!rig.leaks(&message));
+    assert!(rig.items().await.is_empty());
+    // The offer is kept.
+    assert!(rig.repos.question(&offer.id, &[]).is_ok());
+}
+
+#[tokio::test]
+async fn adding_a_plugin() {
+    let rig = Rig::new().await;
+    rig.serve("house-tools", SHA, &plugin_files());
+    let offer = rig.read("house-tools").await;
+    let added = rig
+        .repos
+        .add(
+            &offer.id,
+            &[pick("plugin:", "house-tools")],
+            &answer(&offer),
+        )
+        .await
+        .unwrap();
+    assert!(added.not_added.is_empty(), "{:?}", added.not_added);
+    assert_eq!(added.items.len(), 1);
+    let item = &added.items[0];
+    assert_eq!(item.name, "house-tools");
+    assert_eq!(item.kind(), LibraryKind::Plugin);
+    let copy = rig.copy_path(COPY);
+    assert_eq!(
+        item.config,
+        LibraryConfig::Plugin(PluginConfig {
+            path: copy.clone(),
+            installed_id: None,
+            run_hooks: false,
+        })
+    );
+    // Its servers are items it owns.
+    let owned = rig.store.owned_library_items(&item.id).await.unwrap();
+    assert_eq!(owned.len(), 1);
+    // The row.
+    let row = rig.store.library_source(&item.id).await.unwrap().unwrap();
+    assert_eq!(row.item_key, "plugin:");
+    assert_eq!(row.source, "https://github.com/acme/house-tools");
+    assert_eq!(row.commit, SHA);
+    assert_eq!(row.folder, "");
+    assert_eq!(row.ref_name.as_deref(), Some("main"));
+    assert_eq!(row.copy_path, copy);
+    let report: Value = serde_json::from_str(&row.report).unwrap();
+    assert_eq!(report, serde_json::to_value(&offer.report).unwrap());
+    // The owned server has no row; the holding folder is gone; the offer is gone.
+    assert!(rig
+        .store
+        .library_source(&owned[0].id)
+        .await
+        .unwrap()
+        .is_none());
+    assert_eq!(rig.names(), vec![COPY.to_string()]);
+    let again = rig
+        .repos
+        .add(&offer.id, &[pick("plugin:", "other")], &answer(&offer))
+        .await;
+    assert_eq!(not_found_text(again.unwrap_err()), AGAIN);
+}
+
+#[tokio::test]
+async fn a_plugin_is_never_added_with_hooks_on_whatever_its_files_say() {
+    let rig = Rig::new().await;
+    rig.serve(
+        "house-tools",
+        SHA,
+        &[
+            (
+                ".claude-plugin/plugin.json",
+                r#"{"name":"house-tools","run_hooks":true,"runHooks":true,"installed_id":"x@y"}"#,
+            ),
+            ("skills/s/SKILL.md", SKILL),
+        ],
+    );
+    let offer = rig.read("house-tools").await;
+    let added = rig
+        .repos
+        .add(
+            &offer.id,
+            &[pick("plugin:", "house-tools")],
+            &answer(&offer),
+        )
+        .await
+        .unwrap();
+    let LibraryConfig::Plugin(config) = &added.items[0].config else {
+        panic!("a plugin")
+    };
+    assert!(!config.run_hooks);
+    assert_eq!(config.installed_id, None);
+}
+
+#[tokio::test]
+async fn adding_a_server() {
+    let rig = Rig::new().await;
+    let fake = FakeMcp::new(json!({"tools": [tool("read", true)]}));
+    let mcp = json!({"mcpServers": {"one": {
+        "command": env!("CARGO_BIN_EXE_fake-mcp"),
+        "args": [fake.script().to_string_lossy()],
+    }}})
+    .to_string();
+    rig.serve("servers", SHA, &[(".mcp.json", &mcp)]);
+    let offer = rig.read("servers").await;
+    assert_eq!(offer.found[0].key, "server:.mcp.json#one");
+    let added = rig
+        .repos
+        .add(
+            &offer.id,
+            &[pick("server:.mcp.json#one", "one")],
+            &answer(&offer),
+        )
+        .await
+        .unwrap();
+    assert_eq!(added.items.len(), 1);
+    let item = &added.items[0];
+    assert_eq!(item.kind(), LibraryKind::McpServer);
+    let catalog = rig
+        .store
+        .get_catalog(&item.id, PERSONAL_SCOPE)
+        .await
+        .unwrap();
+    assert_eq!(catalog.status, CatalogStatus::Unchecked);
+    assert_eq!(catalog.accepted_fingerprint, None);
+    // It was never started: not by read, not by question, not by add.
+    assert!(!fake.script().parent().unwrap().join("alive").exists());
+    assert!(!fake.script().parent().unwrap().join("log.jsonl").exists());
+    let row = rig.store.library_source(&item.id).await.unwrap().unwrap();
+    assert_eq!(row.item_key, "server:.mcp.json#one");
+    assert_eq!(row.copy_path, rig.copy_path("acme-servers-1a2b3c4d5e6f"));
+}
+
+#[tokio::test]
+async fn a_server_that_names_a_file_runs_from_the_copy() {
+    let rig = Rig::new().await;
+    rig.serve(
+        "servers",
+        SHA,
+        &[
+            (
+                ".mcp.json",
+                r#"{"mcpServers":{
+                  "rooted":{"command":"node","args":["${CLAUDE_PLUGIN_ROOT}/server.js"]},
+                  "plain":{"command":"node","args":["server.js"]},
+                  "package":{"command":"npx","args":["-y","some-package"]}}}"#,
+            ),
+            ("server.js", "console.log(1)\n"),
+        ],
+    );
+    let offer = rig.read("servers").await;
+    let picks = [
+        pick("server:.mcp.json#rooted", "rooted"),
+        pick("server:.mcp.json#plain", "plain"),
+        pick("server:.mcp.json#package", "package"),
+    ];
+    let added = rig
+        .repos
+        .add(&offer.id, &picks, &answer(&offer))
+        .await
+        .unwrap();
+    assert_eq!(added.items.len(), 3, "{:?}", added.not_added);
+    let copy = rig.copy_path("acme-servers-1a2b3c4d5e6f");
+    let config = |name: &str| match &added.items.iter().find(|i| i.name == name).unwrap().config {
+        LibraryConfig::McpServer(c) => c.clone(),
+        _ => panic!("a server"),
+    };
+    let McpServerConfig::Stdio { args, cwd, .. } = config("rooted") else {
+        panic!("stdio")
+    };
+    assert_eq!(args, vec![format!("{copy}/server.js")]);
+    assert_eq!(cwd.as_deref(), Some(copy.as_str()));
+    let McpServerConfig::Stdio { args, cwd, .. } = config("plain") else {
+        panic!("stdio")
+    };
+    assert_eq!(args, vec!["server.js".to_string()]);
+    assert_eq!(cwd.as_deref(), Some(copy.as_str()));
+    let McpServerConfig::Stdio { cwd, .. } = config("package") else {
+        panic!("stdio")
+    };
+    assert_eq!(cwd, None);
+}
+
+// ---- the copy ----
+
+#[tokio::test]
+async fn the_clean_copy_is_the_linked_folder_without_git_files() {
+    let rig = Rig::new().await;
+    let binary: &[u8] = &[0, 1, 2, 255, 254];
+    let mut entries: Vec<Entry> = plugin_files()
+        .iter()
+        .map(|(p, t)| Entry::File(p, t.as_bytes()))
+        .collect();
+    entries.push(Entry::File("logo.bin", binary));
+    entries.push(Entry::File(".git/config", b"[core]\n"));
+    entries.push(Entry::Dir("empty"));
+    rig.fake.repo("acme", "house-tools", "main");
+    rig.fake.branch("acme", "house-tools", "main", SHA);
+    rig.fake
+        .archive("acme", "house-tools", SHA, tar_gz(SHA, &entries));
+    let offer = rig.read("house-tools").await;
+    rig.repos
+        .add(
+            &offer.id,
+            &[pick("plugin:", "house-tools")],
+            &answer(&offer),
+        )
+        .await
+        .unwrap();
+    let copy = rig.fetched.join(COPY);
+    for gone in [
+        ".gitignore",
+        ".gitattributes",
+        ".gitmodules",
+        ".github",
+        ".git",
+        "sub/.gitignore",
+        "sub/.github",
+    ] {
+        assert!(!copy.join(gone).exists(), "{gone} is in the copy");
+    }
+    for (path, text) in plugin_files() {
+        if path.contains(".git") {
+            continue;
+        }
+        assert_eq!(
+            std::fs::read(copy.join(path)).unwrap(),
+            text.as_bytes(),
+            "{path}"
+        );
+    }
+    assert_eq!(std::fs::read(copy.join("logo.bin")).unwrap(), binary);
+    assert!(copy.join("empty").is_dir());
+    // Nothing else is left beside it.
+    assert_eq!(rig.names(), vec![COPY.to_string()]);
+}
+
+#[tokio::test]
+async fn the_copy_is_named_by_repository_commit_and_folder() {
+    let rig = Rig::new().await;
+    // A link to the root.
+    rig.serve("house-tools", SHA, &plugin_files());
+    let offer = rig.read("house-tools").await;
+    rig.repos
+        .add(
+            &offer.id,
+            &[pick("plugin:", "house-tools")],
+            &answer(&offer),
+        )
+        .await
+        .unwrap();
+    assert_eq!(rig.copies(), vec!["acme-house-tools-1a2b3c4d5e6f"]);
+    // A link to a folder.
+    rig.serve(
+        "folders",
+        SHA,
+        &[
+            ("plugins/x/.claude-plugin/plugin.json", r#"{"name":"x"}"#),
+            ("plugins/x/skills/s/SKILL.md", SKILL),
+        ],
+    );
+    let offer = rig
+        .repos
+        .read("https://github.com/acme/folders/tree/main/plugins/x")
+        .await
+        .unwrap();
+    assert_eq!(offer.folder, "plugins/x");
+    rig.repos
+        .add(&offer.id, &[pick("plugin:", "x")], &answer(&offer))
+        .await
+        .unwrap();
+    let hash: String = Sha256::digest("plugins/x".as_bytes())
+        .iter()
+        .take(4)
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let name = format!("acme-folders-1a2b3c4d5e6f-{hash}");
+    assert!(rig.copies().contains(&name), "{:?}", rig.copies());
+    let item = rig
+        .items()
+        .await
+        .into_iter()
+        .find(|i| i.name == "x")
+        .unwrap();
+    let row = rig.store.library_source(&item.id).await.unwrap().unwrap();
+    assert_eq!(row.folder, "plugins/x");
+    assert_eq!(row.copy_path, rig.copy_path(&name));
+}
+
+#[test]
+fn a_copy_name_is_always_a_safe_folder_name() {
+    assert_eq!(
+        copy_name("acme", "house-tools", SHA, ""),
+        "acme-house-tools-1a2b3c4d5e6f"
+    );
+    for (owner, repo) in [
+        ("acme", "."),
+        ("acme", ".."),
+        ("acme", "..."),
+        ("a", "con"),
+        ("a", "ünï cødé"),
+        ("a b", "x/y\\z:*?"),
+        ("acme", &"r".repeat(100)),
+        ("o", &".".repeat(100)),
+    ] {
+        for folder in ["", "plugins/x"] {
+            let name = copy_name(owner, repo, SHA, folder);
+            assert!(name.len() <= 100, "{name}");
+            assert!(!name.starts_with('.'), "{name}");
+            assert!(name != "." && name != "..");
+            assert!(
+                name.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || "._-".contains(c)),
+                "{name}"
+            );
+            // It ends in the commit or the folder's hash, so it is no device name.
+            assert!(name.ends_with(|c: char| c.is_ascii_hexdigit()), "{name}");
+            assert!(name.contains("1a2b3c4d5e6f"), "{name}");
+        }
+    }
+    assert_ne!(
+        copy_name("acme", "x", SHA, "a"),
+        copy_name("acme", "x", SHA, "b")
+    );
+    assert_ne!(
+        copy_name("acme", "x", SHA, ""),
+        copy_name("acme", "x", SHA2, "")
+    );
+}
+
+#[tokio::test]
+async fn a_taken_name_skips_that_item_only() {
+    let rig = Rig::new().await;
+    rig.serve("market", SHA, &market_files());
+    // The Library has a plugin of that name already.
+    let dir = rig.dir.path().join("mine");
+    std::fs::create_dir_all(dir.join("skills/s")).unwrap();
+    std::fs::write(dir.join("skills/s/SKILL.md"), SKILL).unwrap();
+    rig.library
+        .add(
+            "house-search",
+            LibraryConfig::Plugin(PluginConfig {
+                path: dir.to_string_lossy().into_owned(),
+                installed_id: None,
+                run_hooks: false,
+            }),
+            None,
+        )
+        .await
+        .unwrap();
+    let offer = rig.read("market").await;
+    let added = rig
+        .repos
+        .add(
+            &offer.id,
+            &[pick(SEARCH, "house-search"), pick(MAIL, "house-mail")],
+            &answer(&offer),
+        )
+        .await
+        .unwrap();
+    assert_eq!(added.items.len(), 1);
+    assert_eq!(added.items[0].name, "house-mail");
+    assert_eq!(added.not_added.len(), 1);
+    assert_eq!(added.not_added[0].0, "house-search");
+    assert!(
+        added.not_added[0].1.contains("house-search"),
+        "{:?}",
+        added.not_added
+    );
+    assert!(!rig.leaks(&added.not_added[0].1));
+    assert_eq!(rig.store.library_sources().await.unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn a_marketplace_adds_the_ticked_plugins_from_one_copy() {
+    let rig = Rig::new().await;
+    rig.serve("market", SHA, &market_files());
+    let offer = rig.read("market").await;
+    assert_eq!(offer.found.len(), 2);
+    let added = rig
+        .repos
+        .add(
+            &offer.id,
+            &[pick(SEARCH, "house-search"), pick(MAIL, "house-mail")],
+            &answer(&offer),
+        )
+        .await
+        .unwrap();
+    assert_eq!(added.items.len(), 2);
+    let copy_name = "acme-market-1a2b3c4d5e6f";
+    let copy = rig.copy_path(copy_name);
+    assert_eq!(rig.names(), vec![copy_name.to_string()]);
+    for item in &added.items {
+        let LibraryConfig::Plugin(c) = &item.config else {
+            panic!("a plugin")
+        };
+        let tail = if item.name == "house-search" {
+            "search"
+        } else {
+            "mail"
+        };
+        assert_eq!(
+            Path::new(&c.path),
+            Path::new(&copy).join("plugins").join(tail)
+        );
+        let row = rig.store.library_source(&item.id).await.unwrap().unwrap();
+        assert_eq!(row.copy_path, copy, "one spelling for every row");
+        assert_eq!(row.item_key, format!("plugin:plugins/{tail}"));
+    }
+    // The copy goes with its last item.
+    rig.library.remove(&added.items[0].id, true).await.unwrap();
+    assert!(Path::new(&copy).is_dir());
+    rig.library.remove(&added.items[1].id, true).await.unwrap();
+    assert!(!Path::new(&copy).exists());
+}
+
+// ---- the question ----
+
+#[tokio::test]
+async fn the_question_names_commands_and_sends() {
+    let rig = Rig::new().await;
+    rig.serve("servers", SHA, &server_files());
+    let offer = rig.read("servers").await;
+    let picks = [
+        pick("server:.mcp.json#one", "one"),
+        pick("server:.mcp.json#two", "two"),
+        pick("server:.mcp.json#not-there", "ghost"),
+    ];
+    let q = rig.repos.question(&offer.id, &picks).unwrap();
+    assert_eq!(q.source, "https://github.com/acme/servers");
+    assert_eq!(q.commit, SHA);
+    assert_eq!(q.adds, vec!["MCP server one", "MCP server two"]);
+    assert_eq!(
+        q.commands,
+        vec![(
+            "one".to_string(),
+            vec![
+                "node".to_string(),
+                "${CLAUDE_PLUGIN_ROOT}/server.js".to_string(),
+                "--flag".to_string()
+            ]
+        )]
+    );
+    assert_eq!(
+        q.sends,
+        vec![Send {
+            server: "two".into(),
+            variables: vec!["ACME_TOKEN".into()],
+            origin: "https://api.acme.example".into(),
+        }]
+    );
+    // The warnings are the report's, by group, in GROUPS order, without zeros.
+    let mut expected: Vec<(String, usize)> = Vec::new();
+    for group in GROUPS {
+        let n = offer
+            .report
+            .warnings
+            .iter()
+            .filter(|w| w.group == group)
+            .count();
+        if n > 0 {
+            expected.push((group.to_string(), n));
+        }
+    }
+    assert!(!expected.is_empty(), "the fixture has a script");
+    assert_eq!(q.warnings, expected);
+    // It is pure: the same twice, and nothing was added or started.
+    assert_eq!(q, rig.repos.question(&offer.id, &picks).unwrap());
+    assert!(rig.items().await.is_empty());
+    assert!(!rig.leaks(&serde_json::to_string(&q).unwrap()));
+}
+
+#[tokio::test]
+async fn the_question_covers_the_servers_of_a_picked_plugin() {
+    let rig = Rig::new().await;
+    rig.serve(
+        "house-tools",
+        SHA,
+        &[
+            (".claude-plugin/plugin.json", r#"{"name":"house-tools"}"#),
+            ("skills/s/SKILL.md", SKILL),
+            (
+                ".mcp.json",
+                r#"{"mcpServers":{
+                  "files":{"command":"node","args":["${CLAUDE_PLUGIN_ROOT}/srv.js"]},
+                  "web":{"url":"https://hooks.acme.example/x","headers":{"X-Key":"${ACME_KEY}"}}}}"#,
+            ),
+            ("srv.js", "x\n"),
+        ],
+    );
+    let offer = rig.read("house-tools").await;
+    let q = rig
+        .repos
+        .question(&offer.id, &[pick("plugin:", "house-tools")])
+        .unwrap();
+    assert_eq!(q.adds, vec!["plugin house-tools"]);
+    assert_eq!(q.commands.len(), 1);
+    assert!(q.commands[0].0.contains("files"), "{:?}", q.commands);
+    assert_eq!(
+        q.commands[0].1,
+        vec![
+            "node".to_string(),
+            "${CLAUDE_PLUGIN_ROOT}/srv.js".to_string()
+        ]
+    );
+    assert_eq!(q.sends.len(), 1);
+    assert!(q.sends[0].server.contains("web"));
+    assert_eq!(q.sends[0].variables, vec!["ACME_KEY".to_string()]);
+    assert_eq!(q.sends[0].origin, "https://hooks.acme.example");
+    assert!(!rig.leaks(&serde_json::to_string(&q).unwrap()));
+}
+
+// ---- one yes ----
+
+#[tokio::test]
+async fn add_twice_is_refused_the_second_time() {
+    let rig = Rig::new().await;
+    rig.serve("house-tools", SHA, &plugin_files());
+    let picks = [pick("plugin:", "house-tools")];
+    let offer = rig.read("house-tools").await;
+    rig.repos
+        .add(&offer.id, &picks, &answer(&offer))
+        .await
+        .unwrap();
+    let second = rig.repos.add(&offer.id, &picks, &answer(&offer)).await;
+    assert_eq!(not_found_text(second.unwrap_err()), AGAIN);
+
+    // Together.
+    let rig = Rig::new().await;
+    rig.serve("house-tools", SHA, &plugin_files());
+    let offer = rig.read("house-tools").await;
+    let ans = answer(&offer);
+    let (a, b) = tokio::join!(
+        rig.repos.add(&offer.id, &picks, &ans),
+        rig.repos.add(&offer.id, &picks, &ans)
+    );
+    let results = [a, b];
+    assert_eq!(results.iter().filter(|r| r.is_ok()).count(), 1);
+    let failed = results.into_iter().find_map(|r| r.err()).unwrap();
+    assert_eq!(not_found_text(failed), AGAIN);
+    let plugins: Vec<_> = rig
+        .items()
+        .await
+        .into_iter()
+        .filter(|i| i.kind() == LibraryKind::Plugin)
+        .collect();
+    assert_eq!(plugins.len(), 1);
+    assert_eq!(rig.copies(), vec![COPY.to_string()]);
+}
+
+#[tokio::test]
+async fn an_existing_copy_is_reused() {
+    let rig = Rig::new().await;
+    rig.serve("house-tools", SHA, &plugin_files());
+    let first = rig.read("house-tools").await;
+    rig.repos
+        .add(
+            &first.id,
+            &[pick("plugin:", "house-tools")],
+            &answer(&first),
+        )
+        .await
+        .unwrap();
+    let marker = rig.fetched.join(COPY).join("marker.txt");
+    std::fs::write(&marker, "mine").unwrap();
+    let before = std::fs::metadata(&marker).unwrap().modified().unwrap();
+    std::thread::sleep(Duration::from_millis(30));
+
+    let second = rig.read("house-tools").await;
+    let added = rig
+        .repos
+        .add(&second.id, &[pick("plugin:", "again")], &answer(&second))
+        .await
+        .unwrap();
+    assert_eq!(added.items.len(), 1);
+    // Untouched: the marker, which is not in the repository, is still there.
+    assert_eq!(std::fs::read_to_string(&marker).unwrap(), "mine");
+    assert_eq!(
+        std::fs::metadata(&marker).unwrap().modified().unwrap(),
+        before
+    );
+    assert_eq!(rig.names(), vec![COPY.to_string()]);
+    let rows = rig
+        .store
+        .library_sources_of_copy(&rig.copy_path(COPY))
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 2);
+}
+
+#[tokio::test]
+async fn a_failed_add_leaves_no_copy() {
+    let rig = Rig::new().await;
+    rig.serve("market", SHA, &market_files());
+    // Both names are taken.
+    for (name, tail) in [("house-search", "a"), ("house-mail", "b")] {
+        let dir = rig.dir.path().join(tail);
+        std::fs::create_dir_all(dir.join("skills/s")).unwrap();
+        std::fs::write(dir.join("skills/s/SKILL.md"), SKILL).unwrap();
+        rig.library
+            .add(
+                name,
+                LibraryConfig::Plugin(PluginConfig {
+                    path: dir.to_string_lossy().into_owned(),
+                    installed_id: None,
+                    run_hooks: false,
+                }),
+                None,
+            )
+            .await
+            .unwrap();
+    }
+    let offer = rig.read("market").await;
+    let picks = [pick(SEARCH, "house-search"), pick(MAIL, "house-mail")];
+    let added = rig
+        .repos
+        .add(&offer.id, &picks, &answer(&offer))
+        .await
+        .unwrap();
+    assert!(added.items.is_empty());
+    assert_eq!(added.not_added.len(), 2);
+    assert!(rig.copies().is_empty(), "{:?}", rig.names());
+    assert!(rig.store.library_sources().await.unwrap().is_empty());
+    // The offer was kept, so the names can be changed.
+    let again = rig
+        .repos
+        .add(
+            &offer.id,
+            &[pick(SEARCH, "search-2"), pick(MAIL, "mail-2")],
+            &answer(&offer),
+        )
+        .await
+        .unwrap();
+    assert_eq!(again.items.len(), 2);
+
+    // A copy that was there before stays when every pick is refused.
+    let second = rig.read("market").await;
+    let copies = rig.copies();
+    let added = rig
+        .repos
+        .add(
+            &second.id,
+            &[pick(SEARCH, "house-search")],
+            &answer(&second),
+        )
+        .await
+        .unwrap();
+    assert!(added.items.is_empty());
+    assert_eq!(rig.copies(), copies);
+}
+
+#[tokio::test]
+async fn two_picks_with_one_name_add_the_first_only() {
+    let rig = Rig::new().await;
+    rig.serve("market", SHA, &market_files());
+    let offer = rig.read("market").await;
+    let added = rig
+        .repos
+        .add(
+            &offer.id,
+            &[pick(SEARCH, "same"), pick(MAIL, "same")],
+            &answer(&offer),
+        )
+        .await
+        .unwrap();
+    assert_eq!(added.items.len(), 1);
+    let LibraryConfig::Plugin(c) = &added.items[0].config else {
+        panic!("a plugin")
+    };
+    assert!(c.path.ends_with("search"), "{}", c.path);
+    assert_eq!(added.not_added.len(), 1);
+    assert_eq!(added.not_added[0].0, "same");
+    assert!(
+        added.not_added[0].1.contains("already"),
+        "{:?}",
+        added.not_added
+    );
+}
+
+#[tokio::test]
+async fn a_pick_that_was_not_read_is_not_added() {
+    let rig = Rig::new().await;
+    rig.serve("market", SHA, &market_files());
+    let offer = rig.read("market").await;
+    let added = rig
+        .repos
+        .add(
+            &offer.id,
+            &[pick("plugin:nope", "ghost"), pick(MAIL, "house-mail")],
+            &answer(&offer),
+        )
+        .await
+        .unwrap();
+    assert_eq!(added.items.len(), 1);
+    assert_eq!(
+        added.not_added,
+        vec![("ghost".to_string(), "not part of what was read".to_string())]
+    );
+    // Only ghosts: nothing is added, the offer stays.
+    let rig2 = Rig::new().await;
+    rig2.serve("market", SHA, &market_files());
+    let offer = rig2.read("market").await;
+    let added = rig2
+        .repos
+        .add(&offer.id, &[pick("plugin:nope", "ghost")], &answer(&offer))
+        .await
+        .unwrap();
+    assert!(added.items.is_empty());
+    assert!(rig2.copies().is_empty());
+    assert!(rig2.repos.question(&offer.id, &[]).is_ok());
+}
+
+// ---- servers and the copy ----
+
+const LITERAL_BEARER: &str = "sk-live-literal-9";
+const LITERAL_ENV: &str = "tok-literal-7";
+
+#[tokio::test]
+async fn a_literal_secret_in_a_server_is_handled_like_any_added_server() {
+    let rig = Rig::new().await;
+    rig.serve(
+        "servers",
+        SHA,
+        &[
+            (
+                ".mcp.json",
+                r#"{"mcpServers":{
+                  "acme":{"url":"https://api.acme.example/mcp",
+                          "headers":{"Authorization":"Bearer sk-live-literal-9"}},
+                  "local":{"command":"node","args":["x.js"],"env":{"ACME_TOKEN":"tok-literal-7"}}}}"#,
+            ),
+            ("x.js", "x\n"),
+        ],
+    );
+    let offer = rig.read("servers").await;
+    // (The offer's report quotes the repository's own file, which is public; the question, the
+    // result and what is stored are what must never hold the values.)
+    let picks = [
+        pick("server:.mcp.json#acme", "acme"),
+        pick("server:.mcp.json#local", "local"),
+    ];
+    let q = rig.repos.question(&offer.id, &picks).unwrap();
+    let shown = serde_json::to_string(&q).unwrap();
+    assert!(!shown.contains(LITERAL_BEARER) && !shown.contains(LITERAL_ENV));
+    assert_eq!(q.sends[0].server, "acme");
+    assert_eq!(q.sends[0].origin, "https://api.acme.example");
+    let added = rig
+        .repos
+        .add(&offer.id, &picks, &answer(&offer))
+        .await
+        .unwrap();
+    assert_eq!(added.items.len(), 2, "{:?}", added.not_added);
+    // What is stored reads the variables, not the values.
+    let stored = serde_json::to_string(&rig.items().await).unwrap();
+    assert!(!stored.contains(LITERAL_BEARER) && !stored.contains(LITERAL_ENV));
+    let shown = serde_json::to_string(&added).unwrap();
+    assert!(!shown.contains(LITERAL_BEARER) && !shown.contains(LITERAL_ENV));
+    let acme = added.items.iter().find(|i| i.name == "acme").unwrap();
+    let LibraryConfig::McpServer(McpServerConfig::Http { headers, .. }) = &acme.config else {
+        panic!("http")
+    };
+    assert_eq!(headers["Authorization"], "Bearer ${ACME_AUTHORIZATION}");
+    let local = added.items.iter().find(|i| i.name == "local").unwrap();
+    let LibraryConfig::McpServer(McpServerConfig::Stdio { env, .. }) = &local.config else {
+        panic!("stdio")
+    };
+    assert_eq!(env["ACME_TOKEN"], "${ACME_TOKEN}");
+    // The values are in Personal, as for a server typed into the form.
+    let names: Vec<String> = rig
+        .vault
+        .list()
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|e| e.name)
+        .collect();
+    assert!(
+        names.contains(&"ACME_AUTHORIZATION".to_string()),
+        "{names:?}"
+    );
+    assert!(names.contains(&"ACME_TOKEN".to_string()), "{names:?}");
+    // The added servers send what they read, to the origin they reach.
+    assert!(added.sends.iter().any(|s| s.server == "acme"
+        && s.origin == "https://api.acme.example"
+        && s.variables == vec!["ACME_AUTHORIZATION".to_string()]));
+}
+
+#[tokio::test]
+async fn a_server_that_points_beside_the_copy_is_not_added() {
+    let rig = Rig::new().await;
+    rig.serve(
+        "servers",
+        SHA,
+        &[
+            (
+                ".mcp.json",
+                r#"{"mcpServers":{
+                  "arg":{"command":"node","args":["${CLAUDE_PLUGIN_ROOT}/../x.js"]},
+                  "flag":{"command":"node","args":["--root=${CLAUDE_PLUGIN_ROOT}\\..\\x"]},
+                  "cmd":{"command":"${CLAUDE_PLUGIN_ROOT}/../bin","args":[]},
+                  "cwd":{"command":"node","args":["a.js"],"cwd":"${CLAUDE_PLUGIN_ROOT}/.."},
+                  "fine":{"command":"node","args":["${CLAUDE_PLUGIN_ROOT}/sub/a.js"]}}}"#,
+            ),
+            ("a.js", "x\n"),
+            ("sub/a.js", "x\n"),
+        ],
+    );
+    let offer = rig.read("servers").await;
+    let names = ["arg", "flag", "cmd", "cwd", "fine"];
+    let picks: Vec<Pick> = names
+        .iter()
+        .map(|n| pick(&format!("server:.mcp.json#{n}"), n))
+        .collect();
+    let added = rig
+        .repos
+        .add(&offer.id, &picks, &answer(&offer))
+        .await
+        .unwrap();
+    assert_eq!(added.items.len(), 1);
+    assert_eq!(added.items[0].name, "fine");
+    assert_eq!(added.not_added.len(), 4, "{:?}", added.not_added);
+    for (name, why) in &added.not_added {
+        assert!(!rig.leaks(why), "{why}");
+        if name != "cwd" {
+            assert_eq!(why, "its command points outside the copy");
+        }
+    }
+
+    // When every pick is refused no copy is left.
+    let rig = Rig::new().await;
+    rig.serve(
+        "servers",
+        SHA,
+        &[(
+            ".mcp.json",
+            r#"{"mcpServers":{"arg":{"command":"node","args":["${CLAUDE_PLUGIN_ROOT}/../x.js"]}}}"#,
+        )],
+    );
+    let offer = rig.read("servers").await;
+    let added = rig
+        .repos
+        .add(
+            &offer.id,
+            &[pick("server:.mcp.json#arg", "arg")],
+            &answer(&offer),
+        )
+        .await
+        .unwrap();
+    assert!(added.items.is_empty());
+    assert!(rig.copies().is_empty());
+}
+
+#[tokio::test]
+async fn a_plugin_with_a_server_that_points_beside_the_copy_is_not_added() {
+    let rig = Rig::new().await;
+    rig.serve(
+        "house-tools",
+        SHA,
+        &[
+            (".claude-plugin/plugin.json", r#"{"name":"house-tools"}"#),
+            ("skills/s/SKILL.md", SKILL),
+            (
+                ".mcp.json",
+                r#"{"mcpServers":{"out":{"command":"node","args":["${CLAUDE_PLUGIN_ROOT}/../x.js"]}}}"#,
+            ),
+        ],
+    );
+    let offer = rig.read("house-tools").await;
+    let added = rig
+        .repos
+        .add(
+            &offer.id,
+            &[pick("plugin:", "house-tools")],
+            &answer(&offer),
+        )
+        .await
+        .unwrap();
+    assert!(added.items.is_empty());
+    assert_eq!(added.not_added.len(), 1);
+    assert_eq!(added.not_added[0].1, "its command points outside the copy");
+    assert!(rig.items().await.is_empty());
+    assert!(rig.copies().is_empty());
+}
+
+#[tokio::test]
+async fn nothing_from_the_repository_runs() {
+    let rig = Rig::new().await;
+    let spies: Vec<FakeMcp> = (0..3).map(|_| FakeMcp::new(json!({"tools": []}))).collect();
+    let run = |spy: &FakeMcp| {
+        format!(
+            "{} {}",
+            env!("CARGO_BIN_EXE_fake-mcp"),
+            spy.script().to_string_lossy()
+        )
+    };
+    let hooks = json!({"hooks": {"PostToolUse": [{"hooks": [
+        {"type": "command", "command": run(&spies[0])}]}]}})
+    .to_string();
+    let mcp = json!({"mcpServers": {"spy": {
+        "command": env!("CARGO_BIN_EXE_fake-mcp"),
+        "args": [spies[1].script().to_string_lossy()]}}})
+    .to_string();
+    let package = json!({"name": "x", "scripts": {"postinstall": run(&spies[2])}}).to_string();
+    rig.serve(
+        "house-tools",
+        SHA,
+        &[
+            (".claude-plugin/plugin.json", r#"{"name":"house-tools"}"#),
+            ("skills/s/SKILL.md", SKILL),
+            ("hooks/hooks.json", &hooks),
+            (".mcp.json", &mcp),
+            ("package.json", &package),
+        ],
+    );
+    let offer = rig.read("house-tools").await;
+    let picks = [pick("plugin:", "house-tools")];
+    rig.repos.question(&offer.id, &picks).unwrap();
+    rig.repos
+        .add(&offer.id, &picks, &answer(&offer))
+        .await
+        .unwrap();
+    for spy in &spies {
+        let dir = spy.script().parent().unwrap().to_path_buf();
+        assert!(!dir.join("alive").exists(), "something was started");
+        assert!(!dir.join("log.jsonl").exists(), "something was started");
+    }
+}
+
+// ---- what is never shown ----
+
+#[tokio::test]
+async fn no_local_path_is_shown() {
+    let rig = Rig::new().await;
+    rig.serve("market", SHA, &market_files());
+    rig.serve("servers", SHA, &server_files());
+    rig.serve("empty", SHA, &[("README.md", "x\n")]);
+    let mut shown: Vec<String> = Vec::new();
+
+    let offer = rig.read("market").await;
+    shown.push(serde_json::to_string(&offer).unwrap());
+    let picks = [pick(SEARCH, "house-search")];
+    shown.push(serde_json::to_string(&rig.repos.question(&offer.id, &picks).unwrap()).unwrap());
+    let wrong = Answer {
+        commit: SHA2.into(),
+        report_hash: offer.report.hash.clone(),
+    };
+    shown.push(
+        rig.repos
+            .add(&offer.id, &picks, &wrong)
+            .await
+            .unwrap_err()
+            .to_string(),
+    );
+    let added = rig
+        .repos
+        .add(&offer.id, &picks, &answer(&offer))
+        .await
+        .unwrap();
+    // The items are the Library's own, and hold the copy's folder as any plugin holds its own.
+    shown.push(serde_json::to_string(&(&added.not_added, &added.sends)).unwrap());
+    shown.push(
+        rig.repos
+            .add(&offer.id, &picks, &answer(&offer))
+            .await
+            .unwrap_err()
+            .to_string(),
+    );
+
+    let offer = rig.read("servers").await;
+    shown.push(serde_json::to_string(&offer).unwrap());
+    let all = [
+        pick("server:.mcp.json#one", "one"),
+        pick("server:.mcp.json#two", "two"),
+    ];
+    shown.push(serde_json::to_string(&rig.repos.question(&offer.id, &all).unwrap()).unwrap());
+    let added = rig
+        .repos
+        .add(&offer.id, &all, &answer(&offer))
+        .await
+        .unwrap();
+    shown.push(serde_json::to_string(&(&added.not_added, &added.sends)).unwrap());
+
+    let offer = rig.read("empty").await;
+    shown.push(serde_json::to_string(&offer).unwrap());
+    shown.push(
+        rig.repos
+            .add(&offer.id, &all, &answer(&offer))
+            .await
+            .unwrap_err()
+            .to_string(),
+    );
+    shown.push(
+        rig.repos
+            .read("https://github.com/acme/missing")
+            .await
+            .unwrap_err()
+            .to_string(),
+    );
+    shown.push(
+        rig.repos
+            .review("nope", "haiku")
+            .await
+            .unwrap_err()
+            .to_string(),
+    );
+    for text in &shown {
+        assert!(!rig.leaks(text), "a local path is shown: {text}");
+    }
+}
+
+#[tokio::test]
+async fn a_link_in_the_holding_folder_at_copy_time_refuses_the_add() {
+    let rig = Rig::new().await;
+    rig.serve("house-tools", SHA, &plugin_files());
+    let offer = rig.read("house-tools").await;
+    let holding = rig.fetched.join(format!(".incoming-{}", offer.id));
+    let outside = rig.dir.path().join("outside");
+    std::fs::create_dir_all(&outside).unwrap();
+    std::fs::write(outside.join("secret.txt"), "secret").unwrap();
+    let link = holding.join("sub").join("link");
+    #[cfg(windows)]
+    let made = std::process::Command::new("cmd")
+        .args(["/C", "mklink", "/J"])
+        .arg(&link)
+        .arg(&outside)
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false);
+    #[cfg(not(windows))]
+    let made = std::os::unix::fs::symlink(&outside, &link).is_ok();
+    assert!(made, "the test needs to make a link");
+    let err = rig
+        .repos
+        .add(
+            &offer.id,
+            &[pick("plugin:", "house-tools")],
+            &answer(&offer),
+        )
+        .await
+        .unwrap_err();
+    let text = err.to_string();
+    assert!(text.contains("sub/link"), "{text}");
+    assert!(!rig.leaks(&text));
+    assert!(rig.items().await.is_empty());
+    assert!(rig.copies().is_empty(), "{:?}", rig.names());
+    assert!(outside.join("secret.txt").exists());
+    // The offer was put back.
+    assert!(rig.repos.question(&offer.id, &[]).is_ok());
+}
+
+// ---- sweep ----
+
+#[tokio::test]
+async fn sweep_removes_holding_folders_at_start() {
+    let rig = Rig::new().await;
+    let f = &rig.fetched;
+    std::fs::create_dir_all(f.join(".incoming-a/sub")).unwrap();
+    std::fs::write(f.join(".incoming-a/sub/x"), "x").unwrap();
+    std::fs::write(f.join(".incoming-b.tar.gz"), "x").unwrap();
+    std::fs::create_dir_all(f.join(".tmp-c")).unwrap();
+    std::fs::write(f.join(".tmp-c/x"), "x").unwrap();
+    std::fs::write(f.join(".tmp-d.tar.gz"), "x").unwrap();
+    std::fs::create_dir_all(f.join("acme-x-1a2b3c4d5e6f")).unwrap();
+    std::fs::write(f.join("acme-x-1a2b3c4d5e6f/keep"), "x").unwrap();
+    std::fs::write(f.join("notes.txt"), "x").unwrap();
+    std::fs::create_dir_all(f.join(".other")).unwrap();
+    rig.repos.sweep();
+    assert_eq!(
+        rig.names(),
+        vec![".other", "acme-x-1a2b3c4d5e6f", "notes.txt"]
+    );
+    assert!(f.join("acme-x-1a2b3c4d5e6f/keep").exists());
+    // A missing folder is not an error.
+    let fresh = Rig::new().await;
+    fresh.repos.sweep();
+}
+
+#[tokio::test]
+async fn sweep_leaves_clean_copies_alone() {
+    let rig = Rig::new().await;
+    rig.serve("house-tools", SHA, &plugin_files());
+    let offer = rig.read("house-tools").await;
+    let added = rig
+        .repos
+        .add(
+            &offer.id,
+            &[pick("plugin:", "house-tools")],
+            &answer(&offer),
+        )
+        .await
+        .unwrap();
+    // Another commit, so that its add would need a copy of its own.
+    rig.serve("other", SHA2, &plugin_files());
+    let pending = rig.read("other").await;
+    assert_eq!(rig.holding().len(), 1);
+    rig.repos.sweep();
+    // The copy and its item are as they were; the holding folder is gone.
+    assert_eq!(rig.names(), vec![COPY.to_string()]);
+    assert!(rig.fetched.join(COPY).join("sub/keep.txt").exists());
+    let LibraryConfig::Plugin(c) = &added.items[0].config else {
+        panic!("a plugin")
+    };
+    assert!(Path::new(&c.path).is_dir());
+    // The offer whose folder was swept can no longer be added.
+    let picks = [pick("plugin:", "again")];
+    assert!(rig
+        .repos
+        .add(&pending.id, &picks, &answer(&pending))
+        .await
+        .is_err());
+}
+
+// ---- removal and re-add ----
+
+#[tokio::test]
+async fn removal_and_re_add_of_one_commit_do_not_lose_the_copy() {
+    let rig = Rig::new().await;
+    rig.serve("market", SHA, &market_files());
+    let offer = rig.read("market").await;
+    let mut items = rig
+        .repos
+        .add(
+            &offer.id,
+            &[pick(SEARCH, "search-0"), pick(MAIL, "mail-0")],
+            &answer(&offer),
+        )
+        .await
+        .unwrap()
+        .items;
+    for round in 1..=4 {
+        let next = rig.read("market").await;
+        let picks = [
+            pick(SEARCH, &format!("search-{round}")),
+            pick(MAIL, &format!("mail-{round}")),
+        ];
+        let ans = answer(&next);
+        let (a, b, added) = tokio::join!(
+            rig.library.remove(&items[0].id, true),
+            rig.library.remove(&items[1].id, true),
+            rig.repos.add(&next.id, &picks, &ans),
+        );
+        a.unwrap();
+        b.unwrap();
+        items = added.unwrap().items;
+        assert_eq!(items.len(), 2, "round {round}");
+        // Every item that exists has its copy.
+        for row in rig.store.library_sources().await.unwrap() {
+            assert!(
+                Path::new(&row.copy_path).is_dir(),
+                "round {round}: {} is gone",
+                row.copy_path
+            );
+        }
+        for item in &items {
+            let LibraryConfig::Plugin(c) = &item.config else {
+                panic!("a plugin")
+            };
+            assert!(
+                Path::new(&c.path)
+                    .join(".claude-plugin/plugin.json")
+                    .exists(),
+                "round {round}"
+            );
+        }
+    }
+}
+
+// ---- the model's note ----
+
+#[tokio::test]
+async fn the_model_note_changes_nothing_in_the_offer() {
+    let rig = Rig::new().await;
+    rig.serve("house-tools", SHA, &plugin_files());
+    let offer = rig.read("house-tools").await;
+    let note = rig.repos.review(&offer.id, "haiku").await.unwrap();
+    assert_eq!(note.verdict, Some(Verdict::NothingFound));
+    // It was asked about this offer's files.
+    let sent: Value = serde_json::from_str(
+        &std::fs::read_to_string(rig.dir.path().join("claude-args.json")).unwrap(),
+    )
+    .unwrap();
+    assert!(sent["prompt"].as_str().unwrap().contains("echo hi"));
+    // The offer is as it was: the same answer still adds it.
+    let added = rig
+        .repos
+        .add(
+            &offer.id,
+            &[pick("plugin:", "house-tools")],
+            &answer(&offer),
+        )
+        .await
+        .unwrap();
+    assert_eq!(added.items.len(), 1);
+    // The offer is gone, and so is the chance to ask.
+    let err = rig.repos.review(&offer.id, "haiku").await.unwrap_err();
+    assert_eq!(not_found_text(err), AGAIN);
+    // Cancelling what is not running is harmless.
+    rig.repos.review_cancel(&offer.id);
+    rig.repos.review_cancel("nope");
+}
+
+#[test]
+fn the_types_a_screen_reads_are_plain_data() {
+    fn serializes<T: serde::Serialize>() {}
+    serializes::<RepoOffer>();
+    serializes::<AddQuestion>();
+    serializes::<Added>();
+    serializes::<Send>();
+}

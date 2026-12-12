@@ -436,6 +436,8 @@ pub(crate) async fn refresh_plugin(
 pub const APPS_ELSEWHERE: &str =
     "apps join the Library through review, and change or go on the Apps screen";
 
+/// Cloned freely: every clone shares `fetched_copies`.
+#[derive(Clone)]
 pub struct LibraryService {
     store: Store,
     bus: Bus,
@@ -444,6 +446,11 @@ pub struct LibraryService {
     fetched_dir: Option<PathBuf>,
     /// Where a probe, a check and the missing variables read `${VAR}`: Personal.
     vault: Vault,
+    /// Held while a clean copy of a fetched repository is made or checked for use and its rows
+    /// are written (`fetch::service::Repos::add`), and while `remove` decides that no row names
+    /// a copy and deletes it: a re-add of a commit cannot lose the copy a removal is deleting.
+    /// The same lock in every clone.
+    pub(crate) fetched_copies: std::sync::Arc<tokio::sync::Mutex<()>>,
 }
 
 impl LibraryService {
@@ -454,6 +461,7 @@ impl LibraryService {
             bus,
             skills_dir: None,
             fetched_dir: None,
+            fetched_copies: std::sync::Arc::new(tokio::sync::Mutex::new(())),
         }
     }
 
@@ -775,6 +783,18 @@ impl LibraryService {
         Ok(())
     }
 
+    /// Takes back an item that was just added from a fetched repository and could not be
+    /// recorded as such, with the servers it owns. It deletes no copy.
+    pub(crate) async fn forget_added(&self, id: &str) -> Result<()> {
+        let owned = self.store.owned_library_items(id).await?;
+        self.store.remove_library_item(id).await?;
+        publish(&self.bus, id);
+        for server in owned {
+            publish(&self.bus, &server.id);
+        }
+        Ok(())
+    }
+
     /// Deletes the clean copy `copy_path` of a fetched repository when no row names it any more
     /// and it is a folder inside the fetched folder, compared after resolving both (the path is
     /// whatever the database holds). Best effort: a failure is logged, not returned.
@@ -782,6 +802,8 @@ impl LibraryService {
         let Some(fetched) = self.fetched_dir.clone() else {
             return;
         };
+        // Held from the look at the rows to the deletion; an add of the same commit waits.
+        let _copies = self.fetched_copies.lock().await;
         match self.store.library_sources_of_copy(copy_path).await {
             Ok(rows) if rows.is_empty() => {}
             Ok(_) => return,

@@ -341,7 +341,7 @@ pub(crate) fn is_inside(dir: &Path, root: &Path) -> bool {
 }
 
 /// Whether `path` is a symlink, or on Windows a junction or other reparse point.
-fn is_link(path: &Path) -> bool {
+pub(crate) fn is_link(path: &Path) -> bool {
     let Ok(meta) = std::fs::symlink_metadata(path) else {
         return false;
     };

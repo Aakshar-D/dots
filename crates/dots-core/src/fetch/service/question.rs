@@ -1,0 +1,145 @@
+//! What a yes would do, read from the offer alone: the names to add, the warnings by group, the
+//! command line of each stdio server and where each http server sends what it reads. Nothing
+//! is written, started or asked of anyone.
+
+use std::path::Path;
+
+use serde::Serialize;
+
+use super::{Offer, Pick};
+use crate::fetch::found::{server_config, Found, FoundKind};
+use crate::fetch::GROUPS;
+use crate::kit::plugin::read_plugin;
+use crate::library::{http_origin, LibraryKind, McpServerConfig};
+
+/// Where the copy's folder stands in what a person reads.
+const ROOT: &str = "${CLAUDE_PLUGIN_ROOT}";
+
+/// An http server and what it sends: the variables it reads, to the origin its address reaches.
+#[derive(Serialize, Clone, PartialEq, Debug)]
+pub struct Send {
+    pub server: String,
+    pub variables: Vec<String>,
+    pub origin: String,
+}
+
+/// What a person is asked before the yes.
+#[derive(Serialize, Clone, PartialEq, Debug)]
+pub struct AddQuestion {
+    pub source: String,
+    pub commit: String,
+    /// The picked names with their kind: `plugin house-tools`, `MCP server one`.
+    pub adds: Vec<String>,
+    /// The report's warnings: (group, count) in `GROUPS` order, zeros left out.
+    pub warnings: Vec<(String, usize)>,
+    /// Each stdio server, a picked plugin's included: its name and its command line as it will
+    /// be stored, with the copy's folder shown as `${CLAUDE_PLUGIN_ROOT}`.
+    pub commands: Vec<(String, Vec<String>)>,
+    /// Each http server, a picked plugin's included.
+    pub sends: Vec<Send>,
+}
+
+/// Where `config` sends what it reads: the variable names it holds and the origin of its
+/// address (`scheme://host[:port]`). An address that is only known once its variables are read
+/// says so. `None` for a stdio server.
+pub(super) fn send_of(server: &str, config: &McpServerConfig) -> Option<Send> {
+    let McpServerConfig::Http { url, .. } = config else {
+        return None;
+    };
+    let origin = match http_origin(url, &|_| None) {
+        Ok(origin) => origin.ascii,
+        Err(_) => "an address its variables decide".to_string(),
+    };
+    Some(Send {
+        server: server.to_string(),
+        variables: config.variables(),
+        origin,
+    })
+}
+
+/// `text` with the folder `root` shown as `${CLAUDE_PLUGIN_ROOT}`.
+fn shown(text: &str, root: &str) -> String {
+    text.replace(root, ROOT)
+}
+
+/// The command line of a stdio server, `root` shown as `${CLAUDE_PLUGIN_ROOT}`.
+fn command_line(config: &McpServerConfig, root: &str) -> Option<Vec<String>> {
+    match config {
+        McpServerConfig::Stdio { command, args, .. } => Some(
+            std::iter::once(command)
+                .chain(args.iter())
+                .map(|part| shown(part, root))
+                .collect(),
+        ),
+        McpServerConfig::Http { .. } => None,
+    }
+}
+
+/// The servers `pick` of `found` would add, as (name, config, folder shown as the root).
+fn servers_of(offer: &Offer, pick: &Pick, found: &Found) -> Vec<(String, McpServerConfig, String)> {
+    match found.kind {
+        FoundKind::Server => match server_config(&offer.holding, &found.key, Path::new(ROOT)) {
+            Ok(config) => vec![(pick.name.clone(), config, ROOT.to_string())],
+            Err(_) => Vec::new(),
+        },
+        FoundKind::Plugin => {
+            let dir = found
+                .folder
+                .split('/')
+                .filter(|part| !part.is_empty())
+                .fold(offer.holding.clone(), |dir, part| dir.join(part));
+            let Ok(info) = read_plugin(&dir) else {
+                return Vec::new();
+            };
+            let root = dir.to_string_lossy().into_owned();
+            info.server_items(&pick.name)
+                .into_iter()
+                .map(|(name, config)| (name, config, root.clone()))
+                .collect()
+        }
+    }
+}
+
+/// The question for `picks` of `offer`. A pick that is not part of the offer is left out.
+pub(super) fn build(offer: &Offer, picks: &[Pick]) -> AddQuestion {
+    let mut adds = Vec::new();
+    let mut commands = Vec::new();
+    let mut sends = Vec::new();
+    for pick in picks {
+        let Some(found) = offer.findings.found.iter().find(|f| f.key == pick.key) else {
+            continue;
+        };
+        let kind = match found.kind {
+            FoundKind::Plugin => LibraryKind::Plugin,
+            FoundKind::Server => LibraryKind::McpServer,
+        };
+        adds.push(format!("{} {}", kind.label(), pick.name));
+        for (name, config, root) in servers_of(offer, pick, found) {
+            if let Some(line) = command_line(&config, &root) {
+                commands.push((name, line));
+            } else if let Some(send) = send_of(&name, &config) {
+                sends.push(send);
+            }
+        }
+    }
+    let warnings = GROUPS
+        .iter()
+        .filter_map(|group| {
+            let count = offer
+                .report
+                .warnings
+                .iter()
+                .filter(|w| w.group == *group)
+                .count();
+            (count > 0).then(|| (group.to_string(), count))
+        })
+        .collect();
+    AddQuestion {
+        source: offer.source.clone(),
+        commit: offer.commit.clone(),
+        adds,
+        warnings,
+        commands,
+        sends,
+    }
+}
