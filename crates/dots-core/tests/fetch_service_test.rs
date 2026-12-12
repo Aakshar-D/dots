@@ -4,200 +4,23 @@
 
 mod common;
 
-use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::path::Path;
 use std::time::Duration;
 
-use common::fake_github::{tar_gz, Entry, FakeGitHub};
+use common::fake_github::{tar_gz, Entry};
 use common::fake_mcp::{tool, FakeMcp};
-use common::temp_store;
-use dots_core::engine::claude::once::OnceRunner;
-use dots_core::events::new_bus;
+use common::fetch_rig::{answer, not_found_text, pick, Rig, AGAIN, COPY, SHA, SHA2};
 use dots_core::fetch::review::Verdict;
 use dots_core::fetch::service::{
-    copy_name, AddQuestion, Added, Answer, Fixed, Pick, RepoOffer, Repos, Send, MAX_OFFERS,
+    copy_name, AddQuestion, Added, Answer, Fixed, Pick, RepoOffer, Send, MAX_OFFERS,
 };
-use dots_core::fetch::{GitHub, GROUPS};
+use dots_core::fetch::GROUPS;
 use dots_core::library::{
     CatalogStatus, LibraryConfig, LibraryKind, McpServerConfig, PluginConfig, PERSONAL_SCOPE,
 };
-use dots_core::library_service::LibraryService;
-use dots_core::store::Store;
-use dots_core::vault::Vault;
 use dots_core::Error;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use tempfile::TempDir;
-use tokio_util::sync::CancellationToken;
-
-const SHA: &str = "1a2b3c4d5e6f1a2b3c4d5e6f1a2b3c4d5e6f1a2b";
-const SHA2: &str = "2b3c4d5e6f1a2b3c4d5e6f1a2b3c4d5e6f1a2b3c";
-const COPY: &str = "acme-house-tools-1a2b3c4d5e6f";
-const AGAIN: &str = "Read the link again.";
-
-struct Rig {
-    dir: TempDir,
-    store: Store,
-    library: LibraryService,
-    vault: Vault,
-    repos: Repos,
-    fake: FakeGitHub,
-    fetched: PathBuf,
-}
-
-fn fake_claude(dir: &Path, answer: &str) -> OnceRunner {
-    let script = json!([
-        {"emit": {"type": "system", "subtype": "init", "session_id": "$SESSION"}},
-        {"emit": {"type": "assistant", "message": {"content": [{"type": "text", "text": answer}]}}},
-        {"emit": {"type": "result", "subtype": "success", "is_error": false, "result": answer,
-                  "usage": {"input_tokens": 1, "output_tokens": 1}}},
-    ]);
-    let path = dir.join("claude-script.json");
-    std::fs::write(&path, script.to_string()).unwrap();
-    OnceRunner::new(
-        Some(PathBuf::from(env!("CARGO_BIN_EXE_fake-claude"))),
-        vec![
-            (
-                "FAKE_CLAUDE_SCRIPT".into(),
-                path.to_string_lossy().to_string(),
-            ),
-            (
-                "FAKE_CLAUDE_ARGS_OUT".into(),
-                dir.join("claude-args.json").to_string_lossy().to_string(),
-            ),
-        ],
-        dir.join("once"),
-        Duration::from_secs(30),
-        CancellationToken::new(),
-    )
-}
-
-impl Rig {
-    async fn new() -> Rig {
-        let (dir, store) = temp_store().await;
-        let fetched = dir.path().join("fetched");
-        let vault = Vault::in_memory(store.clone());
-        let library = LibraryService::new(store.clone(), new_bus())
-            .with_vault(vault.clone())
-            .with_fetched_dir(fetched.clone());
-        let fake = FakeGitHub::start().await;
-        let github = GitHub::at(&fake.api(), &fake.codeload());
-        let once = Arc::new(fake_claude(
-            dir.path(),
-            r#"{"verdict":"nothing_found","notes":[]}"#,
-        ));
-        let repos = Repos::new(
-            store.clone(),
-            library.clone(),
-            github,
-            once,
-            fetched.clone(),
-        );
-        Rig {
-            dir,
-            store,
-            library,
-            vault,
-            repos,
-            fake,
-            fetched,
-        }
-    }
-
-    /// `acme/<repo>` at `sha`, as its default branch `main`, holding `files`.
-    fn serve(&self, repo: &str, sha: &str, files: &[(&str, &str)]) {
-        self.serve_as("acme", repo, sha, files);
-    }
-
-    fn serve_as(&self, owner: &str, repo: &str, sha: &str, files: &[(&str, &str)]) {
-        let entries: Vec<Entry> = files
-            .iter()
-            .map(|(path, text)| Entry::File(path, text.as_bytes()))
-            .collect();
-        self.fake.repo(owner, repo, "main");
-        self.fake.branch(owner, repo, "main", sha);
-        self.fake.archive(owner, repo, sha, tar_gz(sha, &entries));
-    }
-
-    async fn read(&self, repo: &str) -> RepoOffer {
-        self.repos
-            .read(&format!("https://github.com/acme/{repo}"))
-            .await
-            .unwrap()
-    }
-
-    /// The names under `fetched`, sorted.
-    fn names(&self) -> Vec<String> {
-        let mut names: Vec<String> = match std::fs::read_dir(&self.fetched) {
-            Ok(read) => read
-                .flatten()
-                .map(|e| e.file_name().to_string_lossy().into_owned())
-                .collect(),
-            Err(_) => Vec::new(),
-        };
-        names.sort();
-        names
-    }
-
-    fn holding(&self) -> Vec<String> {
-        self.names()
-            .into_iter()
-            .filter(|n| n.starts_with(".incoming-"))
-            .collect()
-    }
-
-    /// Everything under `fetched` that is not a holding folder: a leftover `.tmp-*` shows here.
-    fn non_holding(&self) -> Vec<String> {
-        self.names()
-            .into_iter()
-            .filter(|n| !n.starts_with(".incoming-"))
-            .collect()
-    }
-
-    fn copies(&self) -> Vec<String> {
-        self.names()
-            .into_iter()
-            .filter(|n| !n.starts_with('.'))
-            .collect()
-    }
-
-    fn copy_path(&self, name: &str) -> String {
-        self.fetched.join(name).to_string_lossy().into_owned()
-    }
-
-    async fn items(&self) -> Vec<dots_core::library::LibraryItem> {
-        self.store.list_library_items().await.unwrap()
-    }
-
-    /// Whether `text` holds this rig's temp folder, in any spelling.
-    fn leaks(&self, text: &str) -> bool {
-        let root = self.dir.path().to_string_lossy().into_owned();
-        text.contains(&root)
-            || text.contains(&root.replace('\\', "/"))
-            || text.contains(&root.replace('\\', "\\\\"))
-    }
-}
-
-fn pick(key: &str, name: &str) -> Pick {
-    Pick {
-        key: key.into(),
-        name: name.into(),
-    }
-}
-
-fn answer(offer: &RepoOffer) -> Answer {
-    Answer {
-        commit: offer.commit.clone(),
-        report_hash: offer.report.hash.clone(),
-    }
-}
-
-fn not_found_text(e: Error) -> String {
-    match e {
-        Error::NotFound(m) => m,
-        other => panic!("expected NotFound, got {other:?}"),
-    }
-}
 
 const SKILL: &str = "---\nname: s\ndescription: Does a thing.\n---\nBody.\n";
 

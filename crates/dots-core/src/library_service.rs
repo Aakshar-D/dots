@@ -798,7 +798,7 @@ impl LibraryService {
     /// Deletes the clean copy `copy_path` of a fetched repository when no row names it any more
     /// and it is a folder inside the fetched folder, compared after resolving both (the path is
     /// whatever the database holds). Best effort: a failure is logged, not returned.
-    async fn delete_unused_copy(&self, copy_path: &str) {
+    pub(crate) async fn delete_unused_copy(&self, copy_path: &str) {
         let Some(fetched) = self.fetched_dir.clone() else {
             return;
         };

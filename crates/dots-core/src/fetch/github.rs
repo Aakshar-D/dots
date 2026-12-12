@@ -183,6 +183,48 @@ impl GitHub {
         }
     }
 
+    /// The commit a branch or tag the caller already knows is at now, under the same budget as
+    /// `resolve`. The ref is looked up as a branch (`git/ref/heads/<name>`) and then as a tag,
+    /// exactly as a link's ref is, and nowhere else: never as a commit id or any other ref.
+    pub async fn resolve_ref(
+        &self,
+        owner: &str,
+        repo: &str,
+        ref_name: &str,
+        folder: &str,
+    ) -> Result<Resolved> {
+        let looked = async {
+            // A dot or empty part would be folded into the path by the URL parser.
+            if ref_name.is_empty()
+                || ref_name
+                    .split('/')
+                    .any(|p| p.is_empty() || p == "." || p == "..")
+            {
+                return Ok(None);
+            }
+            for kind in ["heads", "tags"] {
+                if let Some(commit) = self.ref_commit(owner, repo, kind, ref_name).await? {
+                    return Ok(Some(commit));
+                }
+            }
+            Ok(None)
+        };
+        match tokio::time::timeout(self.budget, looked).await {
+            Ok(Ok(Some(commit))) => Ok(Resolved {
+                owner: owner.to_string(),
+                repo: repo.to_string(),
+                commit,
+                ref_name: Some(ref_name.to_string()),
+                folder: folder.to_string(),
+            }),
+            Ok(Ok(None)) => Err(Error::NotFound(format!(
+                "{ref_name} is no longer in {owner}/{repo}."
+            ))),
+            Ok(Err(e)) => Err(e),
+            Err(_) => Err(Error::Other(UNREACHABLE.to_string())),
+        }
+    }
+
     /// A shorter budget for `resolve`. For tests.
     #[doc(hidden)]
     pub fn with_budget(mut self, budget: Duration) -> GitHub {

@@ -9,6 +9,7 @@
 
 mod copy;
 mod question;
+mod update;
 
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
@@ -18,6 +19,7 @@ use serde::{Deserialize, Serialize};
 
 pub use self::copy::copy_name;
 pub use self::question::{AddQuestion, Fixed, Send};
+pub use self::update::UpdateOffer;
 use crate::engine::claude::once::OnceRunner;
 use crate::fetch::found::{find, server_config, CannotAdd, Found, FoundKind};
 use crate::fetch::review::{review as ask_model, ReviewNote};
@@ -262,6 +264,11 @@ impl Repos {
     async fn read_link(&self, link: &str) -> Result<RepoOffer> {
         let link = parse_link(link)?;
         let at = self.github.resolve(&link).await?;
+        self.read_at(at).await
+    }
+
+    /// The rest of a read, from the commit it resolved to: download, unpack, find, check, hold.
+    async fn read_at(&self, at: Resolved) -> Result<RepoOffer> {
         tokio::fs::create_dir_all(&self.fetched).await?;
         let id = new_id();
         let archive = self.fetched.join(format!(".incoming-{id}.tar.gz"));
@@ -368,7 +375,8 @@ impl Repos {
         }
     }
 
-    async fn add_taken(&self, offer: &Offer, picks: &[Pick], answer: &Answer) -> Result<Added> {
+    /// The yes must name the offer's commit and report hash, in full, and no block may stand.
+    fn refuse_unanswered(offer: &Offer, answer: &Answer) -> Result<()> {
         if answer.commit != offer.commit || answer.report_hash != offer.report.hash {
             return Err(Error::Conflict(
                 "What was shown is not what this link holds now. Read the link again.".into(),
@@ -390,6 +398,11 @@ impl Repos {
                 block.rule
             )));
         }
+        Ok(())
+    }
+
+    async fn add_taken(&self, offer: &Offer, picks: &[Pick], answer: &Answer) -> Result<Added> {
+        Self::refuse_unanswered(offer, answer)?;
         if picks.is_empty() {
             return Err(Error::Invalid("Pick something to add.".into()));
         }
@@ -415,10 +428,7 @@ impl Repos {
         // From before the copy is looked for until the rows are written, so that a removal
         // cannot delete the copy this add is about to rely on.
         let _copies = self.library.fetched_copies.lock().await;
-        let name = copy_name(&offer.owner, &offer.repo, &offer.commit, &offer.folder);
-        let copy_dir = self.fetched.join(name);
-        // The one spelling of the copy's folder: every row holds this string.
-        let copy_path = copy_dir.to_string_lossy().into_owned();
+        let (copy_dir, copy_path) = self.copy_of(offer);
         let made = self.ensure_copy(offer, &copy_dir, &copy_path).await?;
 
         let mut items = Vec::new();
@@ -445,6 +455,15 @@ impl Repos {
             not_added,
             sends,
         })
+    }
+
+    /// Where the clean copy of the offer is, and the one spelling of that folder that every row
+    /// holds.
+    fn copy_of(&self, offer: &Offer) -> (PathBuf, String) {
+        let name = copy_name(&offer.owner, &offer.repo, &offer.commit, &offer.folder);
+        let copy_dir = self.fetched.join(name);
+        let copy_path = copy_dir.to_string_lossy().into_owned();
+        (copy_dir, copy_path)
     }
 
     /// Makes the copy of the offer at `copy_dir` and says whether this call made it. Under the
@@ -500,18 +519,18 @@ impl Repos {
         .map_err(joined)?
     }
 
-    /// Adds one pick from the copy and records where it came from.
-    async fn add_one(
+    /// What the Library is given for `found` read from the copy: a plugin at its folder in the
+    /// copy with no hooks, a server with its paths inside the copy. A plugin or server that
+    /// would point outside the copy is refused. `name` is the Library name of the item.
+    async fn new_config(
         &self,
-        offer: &Offer,
-        pick: &Pick,
         found: &Found,
+        name: &str,
         copy_dir: &Path,
         copy_path: &str,
-        report_json: &str,
-    ) -> Result<LibraryItem> {
+    ) -> Result<LibraryConfig> {
         let outside = || Error::Invalid(OUTSIDE.into());
-        let config = match found.kind {
+        match found.kind {
             FoundKind::Plugin => {
                 let dir = found
                     .folder
@@ -519,7 +538,7 @@ impl Repos {
                     .filter(|part| !part.is_empty())
                     .fold(copy_dir.to_path_buf(), |dir, part| dir.join(part));
                 let (read, copy_text, name) =
-                    (dir.clone(), copy_path.to_string(), pick.name.clone());
+                    (dir.clone(), copy_path.to_string(), name.to_string());
                 // Every server the plugin would bring, read from the final path.
                 let bad = tokio::task::spawn_blocking(move || {
                     read_plugin(&read).ok().and_then(|info| {
@@ -537,11 +556,11 @@ impl Repos {
                     )));
                 }
                 // Whatever its files say: no hooks, and not one of the installed plugins.
-                LibraryConfig::Plugin(PluginConfig {
+                Ok(LibraryConfig::Plugin(PluginConfig {
                     path: dir.to_string_lossy().into_owned(),
                     installed_id: None,
                     run_hooks: false,
-                })
+                }))
             }
             FoundKind::Server => {
                 let (key, copy) = (found.key.clone(), copy_dir.to_path_buf());
@@ -558,9 +577,24 @@ impl Repos {
                 if copy::points_outside(&config, copy_path) {
                     return Err(outside());
                 }
-                LibraryConfig::McpServer(config)
+                Ok(LibraryConfig::McpServer(config))
             }
-        };
+        }
+    }
+
+    /// Adds one pick from the copy and records where it came from.
+    async fn add_one(
+        &self,
+        offer: &Offer,
+        pick: &Pick,
+        found: &Found,
+        copy_dir: &Path,
+        copy_path: &str,
+        report_json: &str,
+    ) -> Result<LibraryItem> {
+        let config = self
+            .new_config(found, &pick.name, copy_dir, copy_path)
+            .await?;
         // The Library's own add: its name rule, its literal secrets moved into Personal, a
         // plugin's servers made items of their own, and a server left unchecked.
         let item = self.library.add(&pick.name, config, None).await?;

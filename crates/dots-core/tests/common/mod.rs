@@ -10,6 +10,7 @@ pub mod fake_infisical;
 pub mod fake_mail;
 pub mod fake_mcp;
 pub mod fake_openbao;
+pub mod fetch_rig;
 pub mod orgs;
 pub mod playwright;
 pub mod secrets;

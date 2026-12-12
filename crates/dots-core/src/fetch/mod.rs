@@ -19,7 +19,8 @@ pub use review::{
 };
 pub use rules::{check, report_hash, GROUPS};
 pub use service::{
-    copy_name, AddQuestion, Added, Answer, Fixed, Pick, RepoOffer, Repos, Send, MAX_OFFERS,
+    copy_name, AddQuestion, Added, Answer, Fixed, Pick, RepoOffer, Repos, Send, UpdateOffer,
+    MAX_OFFERS,
 };
 
 /// One thing the rule check found: a rule, the group it is shown under (`"block"` for a block),
