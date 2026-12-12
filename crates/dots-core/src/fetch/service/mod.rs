@@ -376,7 +376,8 @@ impl Repos {
     }
 
     /// The yes must name the offer's commit and report hash, in full, and no block may stand.
-    fn refuse_unanswered(offer: &Offer, answer: &Answer) -> Result<()> {
+    /// `refusal` opens the sentence that names the first block.
+    fn refuse_unanswered(offer: &Offer, answer: &Answer, refusal: &str) -> Result<()> {
         if answer.commit != offer.commit || answer.report_hash != offer.report.hash {
             return Err(Error::Conflict(
                 "What was shown is not what this link holds now. Read the link again.".into(),
@@ -394,7 +395,7 @@ impl Repos {
                 format!(": {}", block.excerpt)
             };
             return Err(Error::Invalid(format!(
-                "This cannot be added ({}{place}{why}).",
+                "{refusal} ({}{place}{why}).",
                 block.rule
             )));
         }
@@ -402,7 +403,7 @@ impl Repos {
     }
 
     async fn add_taken(&self, offer: &Offer, picks: &[Pick], answer: &Answer) -> Result<Added> {
-        Self::refuse_unanswered(offer, answer)?;
+        Self::refuse_unanswered(offer, answer, "This cannot be added")?;
         if picks.is_empty() {
             return Err(Error::Invalid("Pick something to add.".into()));
         }

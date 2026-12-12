@@ -11,7 +11,7 @@ use dots_core::fetch::service::{Answer, Pick, RepoOffer, Repos};
 use dots_core::fetch::GitHub;
 use dots_core::library_service::LibraryService;
 use dots_core::store::Store;
-use dots_core::vault::Vault;
+use dots_core::vault::{SecretStore, Vault};
 use dots_core::Error;
 use serde_json::json;
 use tempfile::TempDir;
@@ -64,9 +64,17 @@ pub fn fake_claude(dir: &Path, answer: &str) -> OnceRunner {
 
 impl Rig {
     pub async fn new() -> Rig {
+        Rig::with_secrets(None).await
+    }
+
+    /// As `new`, with a secret store of the test's making in the vault.
+    pub async fn with_secrets(secrets: Option<Arc<dyn SecretStore>>) -> Rig {
         let (dir, store) = temp_store().await;
         let fetched = dir.path().join("fetched");
-        let vault = Vault::in_memory(store.clone());
+        let vault = match secrets {
+            Some(secrets) => Vault::new(store.clone(), secrets),
+            None => Vault::in_memory(store.clone()),
+        };
         let library = LibraryService::new(store.clone(), new_bus())
             .with_vault(vault.clone())
             .with_fetched_dir(fetched.clone());

@@ -195,29 +195,40 @@ impl GitHub {
     ) -> Result<Resolved> {
         let looked = async {
             // A dot or empty part would be folded into the path by the URL parser.
-            if ref_name.is_empty()
-                || ref_name
+            let usable = !ref_name.is_empty()
+                && !ref_name
                     .split('/')
-                    .any(|p| p.is_empty() || p == "." || p == "..")
-            {
-                return Ok(None);
-            }
-            for kind in ["heads", "tags"] {
-                if let Some(commit) = self.ref_commit(owner, repo, kind, ref_name).await? {
-                    return Ok(Some(commit));
+                    .any(|p| p.is_empty() || p == "." || p == "..");
+            if usable {
+                for kind in ["heads", "tags"] {
+                    if let Some(commit) = self.ref_commit(owner, repo, kind, ref_name).await? {
+                        return Ok(Ok(commit));
+                    }
                 }
             }
-            Ok(None)
+            // Only now, with the ref missing, is the repository itself looked at: a repository
+            // that is gone, private or renamed reads differently from a ref that is gone.
+            let url = format!(
+                "{}/repos/{}/{}",
+                self.api,
+                encode(owner, false),
+                encode(repo, false)
+            );
+            let repo_gone = self.json_or_none(&url).await?.is_none();
+            Ok::<std::result::Result<String, bool>, Error>(Err(repo_gone))
         };
         match tokio::time::timeout(self.budget, looked).await {
-            Ok(Ok(Some(commit))) => Ok(Resolved {
+            Ok(Ok(Ok(commit))) => Ok(Resolved {
                 owner: owner.to_string(),
                 repo: repo.to_string(),
                 commit,
                 ref_name: Some(ref_name.to_string()),
                 folder: folder.to_string(),
             }),
-            Ok(Ok(None)) => Err(Error::NotFound(format!(
+            Ok(Ok(Err(true))) => Err(Error::NotFound(format!(
+                "{owner}/{repo} was not found. It may be private, renamed or deleted."
+            ))),
+            Ok(Ok(Err(false))) => Err(Error::NotFound(format!(
                 "{ref_name} is no longer in {owner}/{repo}."
             ))),
             Ok(Err(e)) => Err(e),

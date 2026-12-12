@@ -148,7 +148,14 @@ async fn snapshot(rig: &Rig) -> Snapshot {
 
 async fn assert_unchanged(rig: &Rig, before: &Snapshot) {
     let now = snapshot(rig).await;
-    assert_eq!(now.items, before.items);
+    // What an item is, not when it was last written: putting a config back writes it again.
+    let held = |items: &[LibraryItem]| -> Vec<(String, String, LibraryConfig)> {
+        items
+            .iter()
+            .map(|i| (i.id.clone(), i.name.clone(), i.config.clone()))
+            .collect()
+    };
+    assert_eq!(held(&now.items), held(&before.items));
     assert_eq!(now.rows, before.rows);
     assert_eq!(now.names, before.names);
 }
@@ -317,6 +324,30 @@ async fn the_ref_is_looked_up_as_a_branch_or_tag_only() {
     );
     assert!(
         seen.iter().any(|r| r.contains("/git/ref/tags/v1")),
+        "{seen:?}"
+    );
+
+    // A ref that looks like a commit id and is no longer a branch or tag is gone: it is never
+    // looked up as a commit, and never compared with the main branch.
+    let rig = Rig::new().await;
+    rig.serve("house-tools", SHA, &tools_v1());
+    let item = add_plugin(&rig).await;
+    let mut row = rig.store.library_source(&item.id).await.unwrap().unwrap();
+    row.ref_name = Some("abc1234".into());
+    rig.store.put_library_source(&row).await.unwrap();
+    // A commit of that name exists for GitHub's `commits` call; it must not be asked.
+    rig.fake.commit("acme", "house-tools", "abc1234", SHA2);
+    rig.fake.compare("acme", "house-tools", SHA2, "identical");
+    let before = rig.fake.requests().len();
+    let err = rig.repos.update_check(&item.id).await.unwrap_err();
+    assert_eq!(
+        not_found_text(err),
+        "abc1234 is no longer in acme/house-tools."
+    );
+    let seen: Vec<String> = rig.fake.requests()[before..].to_vec();
+    assert!(
+        seen.iter()
+            .all(|r| !r.contains("/commits/") && !r.contains("/compare/")),
         "{seen:?}"
     );
 }
@@ -646,6 +677,10 @@ async fn an_update_with_a_block_is_refused_and_changes_nothing() {
     let Error::Invalid(message) = err else {
         panic!("expected Invalid")
     };
+    assert!(
+        message.starts_with("This update cannot be applied ("),
+        "{message}"
+    );
     assert!(message.contains("Nothing to add was found"), "{message}");
     assert!(!rig.leaks(&message));
     assert_unchanged(&rig, &before).await;
@@ -892,4 +927,325 @@ async fn assert_every_item_has_its_copy(rig: &Rig) {
         );
         assert!(path.is_dir(), "{path:?}");
     }
+}
+
+// ---- a failure inside the Library's own update ----
+
+const TOKEN_MCP: &str = r#"{"mcpServers":{"s":{"command":"node","args":["x.js"],"env":{"ACME_TOKEN":"sk-live-abc123def456"}}}}"#;
+
+async fn failing_rig() -> Rig {
+    // The secret store refuses `ACME_TOKEN`: a plugin whose new commit brings a server with that
+    // literal secret commits its config, and then fails when its servers are brought in line.
+    let secrets = std::sync::Arc::new(common::secrets::FailingSecrets::new("ACME_TOKEN"));
+    Rig::with_secrets(Some(secrets)).await
+}
+
+fn on_disk(rig: &Rig, name: &str) -> bool {
+    rig.fetched.join(name).is_dir()
+}
+
+#[tokio::test]
+async fn a_failed_library_update_of_the_first_item_is_put_back() {
+    let rig = failing_rig().await;
+    rig.serve("house-tools", SHA, &tools_v1());
+    let item = add_plugin(&rig).await;
+    rig.serve(
+        "house-tools",
+        SHA2,
+        &[
+            (".claude-plugin/plugin.json", MANIFEST),
+            ("skills/s/SKILL.md", SKILL2),
+            (".mcp.json", TOKEN_MCP),
+        ],
+    );
+    let (offer, _) = check(&rig, &item).await;
+    let before = snapshot(&rig).await;
+    let err = rig
+        .repos
+        .update(&item.id, &offer.id, &answer(&offer))
+        .await
+        .unwrap_err();
+    let text = err.to_string();
+    assert!(text.contains("house-tools could not be updated"), "{text}");
+    assert!(!rig.leaks(&text));
+    // The plugin reads its old folder again, its row names it, and no new copy is left.
+    assert_unchanged(&rig, &before).await;
+    assert!(on_disk(&rig, COPY));
+    assert!(!on_disk(&rig, COPY2));
+    assert!(rig.repos.question(&offer.id, &[]).is_ok());
+}
+
+#[tokio::test]
+async fn a_failed_library_update_of_a_second_item_leaves_each_on_its_own_copy() {
+    let rig = failing_rig().await;
+    rig.serve("market", SHA, &market(SKILL, None));
+    let items = add(
+        &rig,
+        "market",
+        &[(SEARCH, "house-search"), (MAIL, "house-mail")],
+    )
+    .await;
+    // `house-mail` moves first (by name); `house-search` brings the refused secret.
+    let mut files = market(SKILL2, None);
+    files.push(("plugins/search/.mcp.json", TOKEN_MCP));
+    rig.serve("market", SHA2, &files);
+    let (offer, _) = check(&rig, &items[0]).await;
+    let err = rig
+        .repos
+        .update(&items[0].id, &offer.id, &answer(&offer))
+        .await
+        .unwrap_err();
+    let text = err.to_string();
+    assert!(
+        text.starts_with("Updated house-mail. house-search could not be updated: "),
+        "{text}"
+    );
+    assert!(text.ends_with(" Update it again."), "{text}");
+    assert!(!rig.leaks(&text));
+    let mail = rig.store.get_library_item(&items[1].id).await.unwrap();
+    let search = rig.store.get_library_item(&items[0].id).await.unwrap();
+    let (mail, search) = if mail.name == "house-mail" {
+        (mail, search)
+    } else {
+        (search, mail)
+    };
+    let row = |id: &str| {
+        let store = rig.store.clone();
+        let id = id.to_string();
+        async move { store.library_source(&id).await.unwrap().unwrap() }
+    };
+    assert_eq!(row(&mail.id).await.copy_path, rig.copy_path(MARKET2));
+    assert_eq!(row(&search.id).await.copy_path, rig.copy_path(MARKET));
+    assert_eq!(
+        plugin_path(&search),
+        rig.fetched.join(MARKET).join("plugins").join("search")
+    );
+    assert!(on_disk(&rig, MARKET) && on_disk(&rig, MARKET2));
+    assert_every_item_has_its_copy(&rig).await;
+}
+
+#[tokio::test]
+async fn an_item_that_cannot_be_put_back_follows_the_new_copy_with_its_row() {
+    let rig = failing_rig().await;
+    rig.serve("house-tools", SHA, &tools_v1());
+    let item = add_plugin(&rig).await;
+    rig.serve(
+        "house-tools",
+        SHA2,
+        &[
+            (".claude-plugin/plugin.json", MANIFEST),
+            ("skills/s/SKILL.md", SKILL2),
+            (".mcp.json", TOKEN_MCP),
+        ],
+    );
+    let (offer, _) = check(&rig, &item).await;
+    // The old folder is gone, so the old config cannot be read again.
+    std::fs::remove_dir_all(rig.fetched.join(COPY)).unwrap();
+    let err = rig
+        .repos
+        .update(&item.id, &offer.id, &answer(&offer))
+        .await
+        .unwrap_err();
+    let text = err.to_string();
+    assert!(text.contains("house-tools could not be updated"), "{text}");
+    assert!(text.ends_with("Update it again."), "{text}");
+    // Row and config agree on the new copy, which exists.
+    let row = rig.store.library_source(&item.id).await.unwrap().unwrap();
+    assert_eq!(row.copy_path, rig.copy_path(COPY2));
+    assert_eq!(row.commit, SHA2);
+    let now = rig.store.get_library_item(&item.id).await.unwrap();
+    assert!(plugin_path(&now).starts_with(rig.fetched.join(COPY2)));
+    assert!(on_disk(&rig, COPY2));
+    assert_every_item_has_its_copy(&rig).await;
+}
+
+// ---- items that follow another ref ----
+
+#[tokio::test]
+async fn only_items_of_the_same_ref_move() {
+    let rig = Rig::new().await;
+    rig.serve("house-tools", SHA, &tools_v1());
+    rig.fake.tag("acme", "house-tools", "v1", SHA);
+    let branch = add_plugin(&rig).await;
+    let offer = rig
+        .repos
+        .read("https://github.com/acme/house-tools/tree/v1")
+        .await
+        .unwrap();
+    let added = rig
+        .repos
+        .add(
+            &offer.id,
+            &[pick("plugin:", "house-tools-tag")],
+            &answer(&offer),
+        )
+        .await
+        .unwrap();
+    let tag = added.items[0].clone();
+    // One copy, two refs.
+    let tag_row = rig.store.library_source(&tag.id).await.unwrap().unwrap();
+    assert_eq!(tag_row.copy_path, rig.copy_path(COPY));
+    assert_eq!(tag_row.ref_name.as_deref(), Some("v1"));
+
+    rig.serve("house-tools", SHA2, &tools_v2());
+    let update = rig
+        .repos
+        .update_check(&branch.id)
+        .await
+        .unwrap()
+        .expect("a new commit");
+    assert_eq!(update.items, vec!["house-tools".to_string()]);
+    let tag_before = rig.store.get_library_item(&tag.id).await.unwrap();
+    rig.repos
+        .update(&branch.id, &update.offer.id, &answer(&update.offer))
+        .await
+        .unwrap();
+    // The tag item is untouched and the old copy stays for it.
+    assert_eq!(
+        rig.store.get_library_item(&tag.id).await.unwrap(),
+        tag_before
+    );
+    assert_eq!(
+        rig.store.library_source(&tag.id).await.unwrap().unwrap(),
+        tag_row
+    );
+    assert!(on_disk(&rig, COPY) && on_disk(&rig, COPY2));
+    let moved = rig.store.library_source(&branch.id).await.unwrap().unwrap();
+    assert_eq!(moved.copy_path, rig.copy_path(COPY2));
+
+    // The tag has not moved: up to date. Once it moves, its own check works.
+    assert_eq!(rig.repos.update_check(&tag.id).await.unwrap(), None);
+    rig.fake.tag("acme", "house-tools", "v1", SHA2);
+    let later = rig
+        .repos
+        .update_check(&tag.id)
+        .await
+        .unwrap()
+        .expect("the tag moved");
+    assert_eq!(later.items, vec!["house-tools-tag".to_string()]);
+
+    // An offer read from another ref of the repository is not an update of the branch item.
+    let other = rig
+        .repos
+        .read("https://github.com/acme/house-tools/tree/v1")
+        .await
+        .unwrap();
+    assert_eq!(other.ref_name.as_deref(), Some("v1"));
+    rig.fake.branch("acme", "house-tools", "main", SHA);
+    let err = rig
+        .repos
+        .update(&branch.id, &other.id, &answer(&other))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        match err {
+            Error::Invalid(m) => m,
+            other => panic!("expected Invalid, got {other:?}"),
+        },
+        NOT_AN_UPDATE
+    );
+}
+
+// ---- what is said ----
+
+#[tokio::test]
+async fn a_repository_that_is_gone_is_told_from_a_ref_that_is_gone() {
+    let rig = Rig::new().await;
+    rig.serve("house-tools", SHA, &tools_v1());
+    let item = add_plugin(&rig).await;
+    let mut row = rig.store.library_source(&item.id).await.unwrap().unwrap();
+    row.source = "https://github.com/acme/ghost".into();
+    rig.store.put_library_source(&row).await.unwrap();
+    let err = rig.repos.update_check(&item.id).await.unwrap_err();
+    assert_eq!(
+        not_found_text(err),
+        "acme/ghost was not found. It may be private, renamed or deleted."
+    );
+}
+
+#[tokio::test]
+async fn an_item_that_can_no_longer_be_added_says_why() {
+    let rig = Rig::new().await;
+    rig.serve("market", SHA, &market(SKILL, None));
+    let items = add(
+        &rig,
+        "market",
+        &[(SEARCH, "house-search"), (MAIL, "house-mail")],
+    )
+    .await;
+    // `house-search` now lives in another repository.
+    rig.serve(
+        "market",
+        SHA2,
+        &[
+            (
+                ".claude-plugin/marketplace.json",
+                r#"{"name":"m","plugins":[{"name":"house-search","source":{"source":"github","repo":"o/r"}},{"name":"house-mail","source":"./plugins/mail"}]}"#,
+            ),
+            (
+                "plugins/mail/.claude-plugin/plugin.json",
+                r#"{"name":"house-mail"}"#,
+            ),
+            ("plugins/mail/skills/s/SKILL.md", SKILL2),
+        ],
+    );
+    let mail = items.iter().find(|i| i.name == "house-mail").unwrap();
+    let (offer, _) = check(&rig, mail).await;
+    let err = rig
+        .repos
+        .update(&mail.id, &offer.id, &answer(&offer))
+        .await
+        .unwrap_err();
+    let Error::Invalid(message) = err else {
+        panic!("expected Invalid")
+    };
+    assert!(
+        message.starts_with("house-search can no longer be added: its source is in another place"),
+        "{message}"
+    );
+    assert!(
+        message.ends_with(". Remove it from the Library, then update."),
+        "{message}"
+    );
+}
+
+// ---- paths the first round left untested ----
+
+#[tokio::test]
+async fn an_unreadable_stored_report_makes_every_warning_new() {
+    let rig = Rig::new().await;
+    rig.serve("house-tools", SHA, &tools_v1());
+    let item = add_plugin(&rig).await;
+    let mut row = rig.store.library_source(&item.id).await.unwrap().unwrap();
+    row.report = "not json".into();
+    rig.store.put_library_source(&row).await.unwrap();
+    rig.serve("house-tools", SHA2, &tools_v2());
+    let update = rig
+        .repos
+        .update_check(&item.id)
+        .await
+        .unwrap()
+        .expect("a new commit");
+    assert!(!update.offer.report.warnings.is_empty());
+    assert_eq!(update.new_warnings, update.offer.report.warnings);
+}
+
+#[tokio::test]
+async fn a_plain_read_of_the_same_ref_is_an_update() {
+    let rig = Rig::new().await;
+    rig.serve("house-tools", SHA, &tools_v1());
+    let item = add_plugin(&rig).await;
+    rig.serve("house-tools", SHA2, &tools_v2());
+    // Read as any link is, not through `update_check`.
+    let offer = rig.read("house-tools").await;
+    assert_eq!(offer.commit, SHA2);
+    let moved = rig
+        .repos
+        .update(&item.id, &offer.id, &answer(&offer))
+        .await
+        .unwrap();
+    assert_eq!(moved.len(), 1);
+    let row = rig.store.library_source(&item.id).await.unwrap().unwrap();
+    assert_eq!(row.commit, SHA2);
+    assert_eq!(rig.names(), vec![COPY2.to_string()]);
 }

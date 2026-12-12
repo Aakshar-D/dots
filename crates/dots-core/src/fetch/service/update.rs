@@ -11,7 +11,7 @@ use super::{text_of, Answer, Offer, RepoOffer, Repos, AGAIN};
 use crate::fetch::found::FoundKind;
 use crate::fetch::{parse_link, Finding, Report};
 use crate::kit::plugin::read_plugin;
-use crate::library::{LibraryConfig, LibraryItem};
+use crate::library::{LibraryConfig, LibraryItem, McpServerConfig};
 use crate::store::ItemSource;
 use crate::{Error, Result};
 
@@ -174,7 +174,7 @@ impl Repos {
         offer: &Offer,
         answer: &Answer,
     ) -> std::result::Result<Vec<LibraryItem>, Stop> {
-        Self::refuse_unanswered(offer, answer)?;
+        Self::refuse_unanswered(offer, answer, "This update cannot be applied")?;
         let report_json = serde_json::to_string(&offer.report).map_err(Error::from)?;
         // From before the rows are read until the last one is written: a second update of the
         // same copy waits, and then finds the rows moved.
@@ -233,29 +233,46 @@ impl Repos {
             }
         }
 
+        // The invariant, on every path out of here: each sibling's row and stored config name
+        // the same copy, and that copy exists. A sibling that was not reached stays on the old
+        // copy (config and row); one that moved is on the new copy (config and row); one that
+        // failed is put back on the old one, or, when that cannot be done, its row follows its
+        // config to the new copy. The new copy goes only when nothing stored names it, and the
+        // old copy only when no row does (`delete_unused_copy`, after the lock is released).
         let mut moved: Vec<LibraryItem> = Vec::new();
+        let mut siblings: Vec<LibraryItem> = Vec::new();
         for (source, item, config) in prepared {
+            siblings.push(item.clone());
             match self
                 .move_one(&source, &item, config, offer, &copy_path, report_json)
                 .await
             {
                 Ok(updated) => moved.push(updated),
-                Err(e) => {
+                Err((e, stuck)) => {
                     let why = text_of(self.safe(e, &[(&copy_dir, "the copy")]));
-                    if moved.is_empty() {
-                        if made {
-                            let _ = tokio::fs::remove_dir_all(&copy_dir).await;
-                        }
+                    if made && !self.copy_is_named(&copy_path, &siblings).await {
+                        let _ = tokio::fs::remove_dir_all(&copy_dir).await;
+                    }
+                    if moved.is_empty() && !stuck {
                         return Err(Stop::Refused(Error::Other(format!(
                             "{} could not be updated: {why}.",
                             item.name
                         ))));
                     }
-                    let names: Vec<&str> = moved.iter().map(|i| i.name.as_str()).collect();
+                    let done = if moved.is_empty() {
+                        String::new()
+                    } else {
+                        let names: Vec<&str> = moved.iter().map(|i| i.name.as_str()).collect();
+                        format!("Updated {}. ", names.join(", "))
+                    };
+                    let reads = if stuck {
+                        " It now reads the new commit."
+                    } else {
+                        ""
+                    };
                     return Err(Stop::Partial(
                         Error::Other(format!(
-                            "Updated {}. {} could not be updated: {why}. Update it again.",
-                            names.join(", "),
+                            "{done}{} could not be updated: {why}.{reads} Update it again.",
                             item.name
                         )),
                         row.copy_path.clone(),
@@ -264,6 +281,24 @@ impl Repos {
             }
         }
         Ok((moved, row.copy_path))
+    }
+
+    /// Whether anything stored names the copy: a row, or the stored config of one of `items`
+    /// (read again now).
+    async fn copy_is_named(&self, copy_path: &str, items: &[LibraryItem]) -> bool {
+        match self.store.library_sources_of_copy(copy_path).await {
+            Ok(rows) if rows.is_empty() => {}
+            // A row, or not knowing: the copy stays.
+            _ => return true,
+        }
+        for item in items {
+            match self.store.get_library_item(&item.id).await {
+                Ok(now) if names_copy(&now.config, copy_path) => return true,
+                Ok(_) | Err(Error::NotFound(_)) => {}
+                Err(_) => return true,
+            }
+        }
+        false
     }
 
     /// The config `item` would have in the new copy, or why it cannot move.
@@ -281,6 +316,23 @@ impl Repos {
             .iter()
             .find(|f| f.key == source.item_key)
         else {
+            // Still in the repository, but as something that cannot be added now.
+            let tail = source
+                .item_key
+                .rsplit(['#', '/', ':'])
+                .next()
+                .unwrap_or_default();
+            if let Some(no) = offer
+                .findings
+                .cannot_add
+                .iter()
+                .find(|c| c.name == item.name || (!tail.is_empty() && c.name == tail))
+            {
+                return Err(Error::Invalid(format!(
+                    "{} can no longer be added: {}. Remove it from the Library, then update.",
+                    item.name, no.why
+                )));
+            }
             return Err(Error::Invalid(format!(
                 "{} is no longer in the repository. Remove it from the Library, then update.",
                 item.name
@@ -305,7 +357,10 @@ impl Repos {
     }
 
     /// Changes one item to `config` through the Library and writes its row for the new commit.
-    /// When the row cannot be written the item's earlier config is put back.
+    /// `LibraryService::update` is not atomic (the config is stored before the plugin's servers
+    /// are brought in line), so on any failure the stored config is looked at again and, when it
+    /// is no longer the old one, the old one is put back. When that cannot be done either, the
+    /// item reads the new copy: its row is written for it too, and `true` says so.
     async fn move_one(
         &self,
         source: &ItemSource,
@@ -314,8 +369,7 @@ impl Repos {
         offer: &Offer,
         copy_path: &str,
         report_json: &str,
-    ) -> Result<LibraryItem> {
-        let updated = self.library.update(&item.id, config).await?;
+    ) -> std::result::Result<LibraryItem, (Error, bool)> {
         let row = ItemSource {
             item_id: item.id.clone(),
             source: source.source.clone(),
@@ -327,12 +381,52 @@ impl Repos {
             report: report_json.to_string(),
             added_at: source.added_at.clone(),
         };
-        if let Err(e) = self.store.put_library_source(&row).await {
-            // An item that reads the new copy while its row names the old one would be lost
-            // to the removal of either.
+        let failure = match self.library.update(&item.id, config).await {
+            Ok(updated) => match self.store.put_library_source(&row).await {
+                Ok(()) => return Ok(updated),
+                Err(e) => e,
+            },
+            Err(e) => e,
+        };
+        let changed = match self.store.get_library_item(&item.id).await {
+            Ok(now) => now.config != item.config,
+            Err(_) => false,
+        };
+        if changed {
             let _ = self.library.update(&item.id, item.config.clone()).await;
-            return Err(e);
         }
-        Ok(updated)
+        let stuck = match self.store.get_library_item(&item.id).await {
+            Ok(now) => names_copy(&now.config, copy_path),
+            Err(_) => false,
+        };
+        if stuck {
+            let _ = self.store.put_library_source(&row).await;
+        }
+        Err((failure, stuck))
+    }
+}
+
+/// Whether `config` reads the folder `copy_path` or something inside it.
+fn names_copy(config: &LibraryConfig, copy_path: &str) -> bool {
+    let inside = |text: &str| {
+        text.contains(copy_path)
+            || text
+                .replace('\\', "/")
+                .contains(&copy_path.replace('\\', "/"))
+    };
+    match config {
+        LibraryConfig::Plugin(plugin) => inside(&plugin.path),
+        LibraryConfig::McpServer(McpServerConfig::Stdio {
+            command,
+            args,
+            cwd,
+            env,
+        }) => {
+            inside(command)
+                || args.iter().any(|a| inside(a))
+                || cwd.as_deref().is_some_and(inside)
+                || env.values().any(|v| inside(v))
+        }
+        _ => false,
     }
 }
