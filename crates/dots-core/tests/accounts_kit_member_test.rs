@@ -1336,3 +1336,51 @@ async fn a_report_does_not_say_hooks_are_off_when_the_person_switched_them_on() 
         report.installed[0].why
     );
 }
+
+#[tokio::test]
+async fn a_newer_kit_finds_the_plugin_the_kit_added_last() {
+    let dir = dirs();
+    let (admin_rt, mut picks) =
+        repo_admin(dir.path(), "admin", "house-tools", HOUSE, SHA, false).await;
+    let path1 = save(&admin_rt, &picks, dir.path(), "kit1").await;
+    let fake = FakeGitHub::start().await;
+    serve(&fake, SHA, &root_plugin(false), "identical");
+    serve(&fake, SHA2, &root_plugin(false), "identical");
+    let rt = start_on(dir.path(), "member", &fake).await;
+    let allow = ["fetch:house-tools"];
+    rt.kit_install(&path1, yes(&rt, &path1, true, &allow).await)
+        .await
+        .unwrap();
+    // The person removes it; the same kit, opened again, adds it anew.
+    let first = plugin_item(&rt, "house-tools").await.unwrap();
+    rt.library().remove(&first.id, true).await.unwrap();
+    assert!(plugin_item(&rt, "house-tools").await.is_none());
+    let report = rt
+        .kit_install(&path1, yes(&rt, &path1, false, &allow).await)
+        .await
+        .unwrap();
+    assert_eq!(names(&report.installed), [("plugin", "house-tools")]);
+    let second = plugin_item(&rt, "house-tools").await.unwrap();
+    assert_ne!(second.id, first.id);
+    // A newer kit with another commit replaces it.
+    picks.plugins[0].repo.as_mut().unwrap().commit = SHA2.to_string();
+    let path2 = save(&admin_rt, &picks, dir.path(), "kit2").await;
+    let report = rt
+        .kit_install(&path2, yes(&rt, &path2, false, &allow).await)
+        .await
+        .unwrap();
+    assert_eq!(
+        names(&report.installed),
+        [("plugin", "house-tools")],
+        "{report:?}"
+    );
+    assert!(report.skipped.is_empty());
+    let item = plugin_item(&rt, "house-tools").await.unwrap();
+    assert_eq!(item.id, second.id);
+    let LibraryConfig::Plugin(config) = &item.config else {
+        panic!("a plugin")
+    };
+    assert!(!config.run_hooks);
+    let row = rt.store().library_source(&item.id).await.unwrap().unwrap();
+    assert_eq!(row.commit, SHA2);
+}

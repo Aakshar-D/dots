@@ -2,7 +2,8 @@
 //! a trust path of its own: only the plugin of a bare `github.com` repository is fetched, only
 //! at a commit that is in the repository's own main branch, the rule check must find no block,
 //! and the plugin is added with its hooks off, whatever its files or the kit say. An item in
-//! the Library is replaced only when it was added from that same repository. Nothing of the
+//! the Library is replaced only when it was added from that same repository, as the very plugin
+//! that is picked now (the row's key and folder must match the pick). Nothing of the
 //! repository runs, and nothing is kept but the clean copy and the Library's rows.
 
 use std::path::Path;
@@ -59,7 +60,8 @@ impl Repos {
     /// repository link and `commit` 40 hex digits that are in the main branch's history.
     ///
     /// With `replace` (an item's id) the item must be a plugin that was added from the same
-    /// repository, else nothing changes. At the commit it already has it is returned as it is;
+    /// repository, as the plugin picked now (its row's `item_key` is the pick's and its folder
+    /// is the root), else nothing changes. At the commit it already has it is returned as it is;
     /// at another it moves to the new commit's copy, ends with hooks off, and its old copy goes
     /// when nothing names it. Items that share its old copy stay where they are.
     ///
@@ -202,7 +204,7 @@ impl Repos {
             return Err(not_from());
         }
         // It must be the plugin that is picked now, not another one of the repository.
-        if key.is_some_and(|key| row.item_key != key) {
+        if key.is_some_and(|key| row.item_key != key || !row.folder.is_empty()) {
             return Err(Error::Invalid(format!(
                 "{name} in the Library is another plugin of that repository"
             )));

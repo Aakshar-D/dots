@@ -3093,6 +3093,7 @@ impl Runtime {
                                 LibraryConfig::Plugin(config) if !config.run_hooks
                             );
                             if replace.is_none() {
+                                items.retain(|i| !(i.kind == "plugin" && &i.name == name));
                                 items.push(KitItem {
                                     kind: "plugin".into(),
                                     name: name.clone(),
@@ -3162,6 +3163,7 @@ impl Runtime {
             });
             match self.library.add(name, config, None).await {
                 Ok(item) => {
+                    items.retain(|i| !(i.kind == "plugin" && &i.name == name));
                     items.push(KitItem {
                         kind: "plugin".into(),
                         name: name.clone(),

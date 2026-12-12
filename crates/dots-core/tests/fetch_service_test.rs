@@ -2324,3 +2324,33 @@ async fn an_item_that_is_another_plugin_of_the_repository_is_not_replaced() {
     assert_eq!(plugin_row(&rig, &search.id).await, row);
     assert_eq!(rig.copies(), vec![COPY.to_string()]);
 }
+
+#[tokio::test]
+async fn a_row_for_another_folder_is_not_the_roots_plugin() {
+    let rig = Rig::new().await;
+    serve_in_main(&rig, SHA, &plugin_files());
+    let first = rig
+        .repos
+        .add_pinned("house-tools", SOURCE, SHA, None)
+        .await
+        .unwrap()
+        .item;
+    // Its row says it is "plugin:" of the folder "sub": not the repository's root plugin.
+    let mut row = plugin_row(&rig, &first.id).await;
+    row.folder = "sub".into();
+    rig.store.put_library_source(&row).await.unwrap();
+    serve_in_main(&rig, SHA2, &plugin_files());
+    for commit in [SHA, SHA2] {
+        let err = rig
+            .repos
+            .add_pinned("house-tools", SOURCE, commit, Some(&first.id))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            invalid_text(err),
+            "house-tools in the Library is another plugin of that repository"
+        );
+    }
+    assert_eq!(plugin_row(&rig, &first.id).await, row);
+    assert_eq!(rig.store.get_library_item(&first.id).await.unwrap(), first);
+}
