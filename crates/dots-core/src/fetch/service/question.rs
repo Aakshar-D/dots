@@ -23,6 +23,15 @@ pub struct Send {
     pub origin: String,
 }
 
+/// The names of the env keys and headers of a server whose values are fixed text in the
+/// repository's config: a value that reads no variable. They are stored as written, or, for
+/// a secret-looking one, moved into Personal by the Library; the values are never shown.
+#[derive(Serialize, Clone, PartialEq, Debug)]
+pub struct Fixed {
+    pub server: String,
+    pub names: Vec<String>,
+}
+
 /// What a person is asked before the yes.
 #[derive(Serialize, Clone, PartialEq, Debug)]
 pub struct AddQuestion {
@@ -37,6 +46,20 @@ pub struct AddQuestion {
     pub commands: Vec<(String, Vec<String>)>,
     /// Each http server, a picked plugin's included.
     pub sends: Vec<Send>,
+    /// Each server (a picked plugin's included) with env keys or headers that are fixed text,
+    /// sorted by name; a server with none is left out.
+    pub fixed: Vec<Fixed>,
+}
+
+/// The names in `config`'s env or headers whose values read no variable (`root` shown as
+/// `${CLAUDE_PLUGIN_ROOT}` first, which is a reference).
+fn fixed_names(config: &McpServerConfig, root: &str) -> Vec<String> {
+    let (McpServerConfig::Stdio { env: map, .. } | McpServerConfig::Http { headers: map, .. }) =
+        config;
+    map.iter()
+        .filter(|(_, value)| !shown(value, root).contains("${"))
+        .map(|(name, _)| name.clone())
+        .collect()
 }
 
 /// Where `config` sends what it reads: the variable names it holds and the origin of its
@@ -105,6 +128,7 @@ pub(super) fn build(offer: &Offer, picks: &[Pick]) -> AddQuestion {
     let mut adds = Vec::new();
     let mut commands = Vec::new();
     let mut sends = Vec::new();
+    let mut fixed = Vec::new();
     for pick in picks {
         let Some(found) = offer.findings.found.iter().find(|f| f.key == pick.key) else {
             continue;
@@ -115,6 +139,13 @@ pub(super) fn build(offer: &Offer, picks: &[Pick]) -> AddQuestion {
         };
         adds.push(format!("{} {}", kind.label(), pick.name));
         for (name, config, root) in servers_of(offer, pick, found) {
+            let names = fixed_names(&config, &root);
+            if !names.is_empty() {
+                fixed.push(Fixed {
+                    server: name.clone(),
+                    names,
+                });
+            }
             if let Some(line) = command_line(&config, &root) {
                 commands.push((name, line));
             } else if let Some(send) = send_of(&name, &config) {
@@ -141,5 +172,6 @@ pub(super) fn build(offer: &Offer, picks: &[Pick]) -> AddQuestion {
         warnings,
         commands,
         sends,
+        fixed,
     }
 }

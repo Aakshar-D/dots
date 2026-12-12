@@ -58,7 +58,9 @@ pub fn copy_name(owner: &str, repo: &str, commit: &str, folder: &str) -> String 
         suffix.push('-');
         suffix.push_str(&hash);
     }
-    let mut head = format!("{}-{}", clean(owner), clean(repo));
+    // GitHub names, and NTFS, do not tell `Acme/Tools` from `acme/tools`: one repository, one
+    // copy, one spelling of its path.
+    let mut head = format!("{}-{}", clean(owner), clean(repo)).to_ascii_lowercase();
     head.truncate(NAME_MAX.saturating_sub(suffix.len()));
     if head.starts_with('.') {
         head.replace_range(..1, "-");
@@ -135,27 +137,30 @@ fn copy_dir(from: &Path, to: &Path, rel: &str, depth: usize) -> Result<()> {
     Ok(())
 }
 
-/// Whether `text` holds the copy's path and then a `..` part: it would point beside the copy.
-fn leaves_copy(text: &str, copy: &str) -> bool {
-    match text.find(copy) {
-        Some(at) => text[at + copy.len()..]
-            .split(['/', '\\'])
-            .any(|part| part == ".."),
-        None => false,
-    }
+/// Whether `text` is an absolute path (a drive, a root or a UNC name).
+fn is_absolute(text: &str) -> bool {
+    text.starts_with(['/', '\\'])
+        || Path::new(text).is_absolute()
+        || text.as_bytes().get(1) == Some(&b':')
 }
 
-/// Whether the command, an argument or the working folder of the stdio server `config` holds
-/// the copy's path `copy` followed by a `..` part (a `${CLAUDE_PLUGIN_ROOT}/../x` that was
-/// replaced). An http server has no such path.
+/// Whether the stdio server `config` points outside the copy `copy`: its command, an argument
+/// or its working folder has a `..` part (split on `/` and `\\`, whatever else it holds), or
+/// its working folder is an absolute path that is not in the copy. An http server has no path.
 pub(super) fn points_outside(config: &McpServerConfig, copy: &str) -> bool {
     match config {
         McpServerConfig::Stdio {
             command, args, cwd, ..
-        } => std::iter::once(command)
-            .chain(args.iter())
-            .chain(cwd.iter())
-            .any(|text| leaves_copy(text, copy)),
+        } => {
+            let up = |text: &String| text.split(['/', '\\']).any(|part| part == "..");
+            std::iter::once(command)
+                .chain(args.iter())
+                .chain(cwd.iter())
+                .any(up)
+                || cwd
+                    .as_deref()
+                    .is_some_and(|c| is_absolute(c) && !c.starts_with(copy))
+        }
         McpServerConfig::Http { .. } => false,
     }
 }

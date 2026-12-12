@@ -17,7 +17,7 @@ use std::sync::{Arc, Mutex};
 use serde::{Deserialize, Serialize};
 
 pub use self::copy::copy_name;
-pub use self::question::{AddQuestion, Send};
+pub use self::question::{AddQuestion, Fixed, Send};
 use crate::engine::claude::once::OnceRunner;
 use crate::fetch::found::{find, server_config, CannotAdd, Found, FoundKind};
 use crate::fetch::review::{review as ask_model, ReviewNote};
@@ -118,11 +118,15 @@ pub struct Repos {
     offers: Mutex<VecDeque<Offer>>,
 }
 
-/// An error that is not for a person's eyes (it may hold a path) as one that is.
-fn plain(e: Error) -> Error {
+/// The words of an error.
+fn text_of(e: Error) -> String {
     match e {
-        Error::Io(_) => Error::Other("Sage could not read the repository's files.".into()),
-        other => other,
+        Error::Invalid(m)
+        | Error::Conflict(m)
+        | Error::NotFound(m)
+        | Error::Other(m)
+        | Error::NotAllowed(m) => m,
+        other => other.to_string(),
     }
 }
 
@@ -186,19 +190,65 @@ impl Repos {
             .ok_or_else(|| Error::NotFound(AGAIN.into()))
     }
 
-    /// Holds `offer` as the newest; the oldest beyond `MAX_OFFERS` go, with their folders.
-    fn hold(&self, offer: Offer) {
-        let pushed_out: Vec<Offer> = {
-            let mut offers = self.offers();
-            offers.push_back(offer);
-            let mut out = Vec::new();
-            while offers.len() > MAX_OFFERS {
-                out.extend(offers.pop_front());
+    /// Holds `offer` as the newest; the oldest beyond `MAX_OFFERS` are taken out and returned,
+    /// for `drop_holdings` once no lock is held.
+    fn hold(&self, offer: Offer) -> Vec<Offer> {
+        let mut offers = self.offers();
+        offers.push_back(offer);
+        let mut out = Vec::new();
+        while offers.len() > MAX_OFFERS {
+            out.extend(offers.pop_front());
+        }
+        out
+    }
+
+    /// Deletes the holding folders of `offers` off the async threads (a folder can be 200 MB).
+    async fn drop_holdings(offers: Vec<Offer>) {
+        if offers.is_empty() {
+            return;
+        }
+        let _ = tokio::task::spawn_blocking(move || {
+            for old in offers {
+                remove_entry(&old.holding);
             }
-            out
+        })
+        .await;
+    }
+
+    /// `e` as something a person may read: a variant that can carry a path from the operating
+    /// system or the database becomes a fixed sentence, and the folders of this machine named
+    /// by `places` (and the fetched folder) are replaced by words in the others.
+    fn safe(&self, e: Error, places: &[(&Path, &str)]) -> Error {
+        let scrub = |mut text: String| {
+            let fetched = (self.fetched.as_path(), "the fetched folder");
+            for (path, label) in places.iter().copied().chain(std::iter::once(fetched)) {
+                let own = path.to_string_lossy().into_owned();
+                // As written, with `/`, and as a `{:?}` shows it (`\\` doubled).
+                for spelling in [
+                    own.clone(),
+                    own.replace('\\', "/"),
+                    own.replace('\\', "\\\\"),
+                ] {
+                    if !spelling.is_empty() {
+                        text = text.replace(&spelling, label);
+                    }
+                }
+            }
+            text
         };
-        for old in pushed_out {
-            remove_entry(&old.holding);
+        match e {
+            Error::NotFound(m) => Error::NotFound(scrub(m)),
+            Error::Invalid(m) => Error::Invalid(scrub(m)),
+            Error::NotAllowed(m) => Error::NotAllowed(scrub(m)),
+            Error::Conflict(m) => Error::Conflict(scrub(m)),
+            Error::Other(m) => Error::Other(scrub(m)),
+            Error::Io(_) => {
+                Error::Other("Sage could not read or write the repository's files.".into())
+            }
+            Error::Json(_) => Error::Other("Sage could not read a file of the repository.".into()),
+            Error::Db(_) | Error::Migrate(_) => {
+                Error::Other("Sage's Library could not be read or written.".into())
+            }
         }
     }
 
@@ -206,11 +256,13 @@ impl Repos {
     /// holding folder, finds what it offers and checks it. Nothing of it is run. Whatever was
     /// made is deleted when anything fails.
     pub async fn read(&self, link: &str) -> Result<RepoOffer> {
+        self.read_link(link).await.map_err(|e| self.safe(e, &[]))
+    }
+
+    async fn read_link(&self, link: &str) -> Result<RepoOffer> {
         let link = parse_link(link)?;
         let at = self.github.resolve(&link).await?;
-        tokio::fs::create_dir_all(&self.fetched)
-            .await
-            .map_err(|e| plain(e.into()))?;
+        tokio::fs::create_dir_all(&self.fetched).await?;
         let id = new_id();
         let archive = self.fetched.join(format!(".incoming-{id}.tar.gz"));
         let holding = self.fetched.join(format!(".incoming-{id}"));
@@ -220,7 +272,7 @@ impl Repos {
             Ok(made) => made,
             Err(e) => {
                 let _ = tokio::fs::remove_dir_all(&holding).await;
-                return Err(plain(e));
+                return Err(e);
             }
         };
         let offer = Offer {
@@ -236,7 +288,8 @@ impl Repos {
             report,
         };
         let view = offer.view();
-        self.hold(offer);
+        let pushed_out = self.hold(offer);
+        Self::drop_holdings(pushed_out).await;
         Ok(view)
     }
 
@@ -298,14 +351,18 @@ impl Repos {
         let offer = self
             .take(offer_id)
             .ok_or_else(|| Error::NotFound(AGAIN.into()))?;
-        let outcome = self.add_taken(&offer, picks, answer).await;
+        let outcome = self
+            .add_taken(&offer, picks, answer)
+            .await
+            .map_err(|e| self.safe(e, &[(&offer.holding, "the holding folder")]));
         match outcome {
             Ok(added) if !added.items.is_empty() => {
-                let _ = tokio::fs::remove_dir_all(&offer.holding).await;
+                Self::drop_holdings(vec![offer]).await;
                 Ok(added)
             }
             other => {
-                self.hold(offer);
+                let pushed_out = self.hold(offer);
+                Self::drop_holdings(pushed_out).await;
                 other
             }
         }
@@ -336,6 +393,8 @@ impl Repos {
         if picks.is_empty() {
             return Err(Error::Invalid("Pick something to add.".into()));
         }
+        // Before anything is added, so that a failure here leaves nothing behind.
+        let report_json = serde_json::to_string(&offer.report)?;
 
         let mut not_added: Vec<(String, String)> = Vec::new();
         let mut wanted: Vec<(&Pick, &Found)> = Vec::new();
@@ -360,32 +419,27 @@ impl Repos {
         let copy_dir = self.fetched.join(name);
         // The one spelling of the copy's folder: every row holds this string.
         let copy_path = copy_dir.to_string_lossy().into_owned();
-        let made = self.ensure_copy(&offer.holding, &copy_dir).await?;
+        let made = self.ensure_copy(offer, &copy_dir, &copy_path).await?;
 
         let mut items = Vec::new();
-        for (pick, found) in wanted {
-            match self
-                .add_one(offer, pick, found, &copy_dir, &copy_path)
-                .await
-            {
+        for (pick, found) in &wanted {
+            let one = self
+                .add_one(offer, pick, found, &copy_dir, &copy_path, &report_json)
+                .await;
+            match one {
                 Ok(item) => items.push(item),
-                Err(e) => not_added.push((
-                    pick.name.clone(),
-                    self.reason(
-                        e,
-                        &[
-                            (&copy_dir, "the copy"),
-                            (&offer.holding, "the holding folder"),
-                        ],
-                    ),
-                )),
+                Err(e) => {
+                    let why = self.safe(e, &[(&copy_dir, "the copy")]);
+                    not_added.push((pick.name.clone(), text_of(why)));
+                }
             }
         }
         if items.is_empty() && made {
             // Only a copy this call made is taken back; a copy that was there is left alone.
             let _ = tokio::fs::remove_dir_all(&copy_dir).await;
         }
-        let sends = self.sends_of(&items).await;
+        let asked: Vec<Pick> = wanted.iter().map(|(p, _)| (*p).clone()).collect();
+        let sends = self.sends_of(offer, &asked, &items).await;
         Ok(Added {
             items,
             not_added,
@@ -393,26 +447,49 @@ impl Repos {
         })
     }
 
-    /// Makes the copy of `holding` at `copy_dir` unless a folder is there already, which is
-    /// used as it is. True when this call made it.
-    async fn ensure_copy(&self, holding: &Path, copy_dir: &Path) -> Result<bool> {
-        let (holding, copy_dir) = (holding.to_path_buf(), copy_dir.to_path_buf());
+    /// Makes the copy of the offer at `copy_dir` and says whether this call made it. Under the
+    /// fetched-copies lock:
+    /// - rows that name the folder must all name this source (whatever the case), commit and
+    ///   folder, else the add is refused: another repository's copy has the name;
+    /// - a folder with such rows is used as it is;
+    /// - a folder with no row may be what a failed delete left, or what another folder's name
+    ///   collided with: it is replaced by a new copy, built beside it and renamed into place.
+    async fn ensure_copy(&self, offer: &Offer, copy_dir: &Path, copy_path: &str) -> Result<bool> {
+        let rows = self.store.library_sources_of_copy(copy_path).await?;
+        let ours = |r: &ItemSource| {
+            r.source.eq_ignore_ascii_case(&offer.source)
+                && r.commit == offer.commit
+                && r.folder == offer.folder
+        };
+        if !rows.iter().all(ours) {
+            return Err(Error::Conflict(
+                "another repository's copy already has this name".into(),
+            ));
+        }
+        let has_rows = !rows.is_empty();
+        let (holding, copy_dir) = (offer.holding.clone(), copy_dir.to_path_buf());
         let tmp = self.fetched.join(format!(".tmp-{}", new_id()));
         tokio::task::spawn_blocking(move || {
-            if std::fs::symlink_metadata(&copy_dir).is_ok() {
+            let exists = std::fs::symlink_metadata(&copy_dir).is_ok();
+            if exists && has_rows {
                 return Ok(false);
             }
             if let Err(e) = copy::make_copy(&holding, &tmp) {
                 remove_entry(&tmp);
                 return Err(e);
             }
+            if exists {
+                remove_entry(&copy_dir);
+                if std::fs::symlink_metadata(&copy_dir).is_ok() {
+                    remove_entry(&tmp);
+                    return Err(Error::Conflict(
+                        "the copy of this commit is in use; close what uses it and try again"
+                            .into(),
+                    ));
+                }
+            }
             match std::fs::rename(&tmp, &copy_dir) {
                 Ok(()) => Ok(true),
-                // Another process made it in the meantime: its copy is the one.
-                Err(_) if copy_dir.exists() => {
-                    remove_entry(&tmp);
-                    Ok(false)
-                }
                 Err(_) => {
                     remove_entry(&tmp);
                     Err(Error::Other("Sage could not put the copy in place.".into()))
@@ -431,7 +508,9 @@ impl Repos {
         found: &Found,
         copy_dir: &Path,
         copy_path: &str,
+        report_json: &str,
     ) -> Result<LibraryItem> {
+        let outside = || Error::Invalid(OUTSIDE.into());
         let config = match found.kind {
             FoundKind::Plugin => {
                 let dir = found
@@ -439,18 +518,23 @@ impl Repos {
                     .split('/')
                     .filter(|part| !part.is_empty())
                     .fold(copy_dir.to_path_buf(), |dir, part| dir.join(part));
-                let (read, copy_text) = (dir.clone(), copy_path.to_string());
-                let outside = tokio::task::spawn_blocking(move || {
-                    read_plugin(&read).is_ok_and(|info| {
-                        info.servers
-                            .iter()
-                            .any(|s| copy::points_outside(&s.config, &copy_text))
+                let (read, copy_text, name) =
+                    (dir.clone(), copy_path.to_string(), pick.name.clone());
+                // Every server the plugin would bring, read from the final path.
+                let bad = tokio::task::spawn_blocking(move || {
+                    read_plugin(&read).ok().and_then(|info| {
+                        info.server_items(&name)
+                            .into_iter()
+                            .find(|(_, config)| copy::points_outside(config, &copy_text))
+                            .map(|(server, _)| server)
                     })
                 })
                 .await
                 .map_err(joined)?;
-                if outside {
-                    return Err(Error::Invalid(OUTSIDE.into()));
+                if let Some(server) = bad {
+                    return Err(Error::Invalid(format!(
+                        "its server {server} points outside the copy"
+                    )));
                 }
                 // Whatever its files say: no hooks, and not one of the installed plugins.
                 LibraryConfig::Plugin(PluginConfig {
@@ -460,17 +544,19 @@ impl Repos {
                 })
             }
             FoundKind::Server => {
-                let (holding, key, copy) = (
-                    offer.holding.clone(),
-                    found.key.clone(),
-                    copy_dir.to_path_buf(),
-                );
+                let (key, copy) = (found.key.clone(), copy_dir.to_path_buf());
                 let config: McpServerConfig =
-                    tokio::task::spawn_blocking(move || server_config(&holding, &key, &copy))
+                    tokio::task::spawn_blocking(move || server_config(&copy, &key, &copy))
                         .await
-                        .map_err(joined)??;
+                        .map_err(joined)?
+                        .map_err(|e| match e {
+                            Error::Invalid(m) if m.contains("not inside its plugin folder") => {
+                                outside()
+                            }
+                            other => other,
+                        })?;
                 if copy::points_outside(&config, copy_path) {
-                    return Err(Error::Invalid(OUTSIDE.into()));
+                    return Err(outside());
                 }
                 LibraryConfig::McpServer(config)
             }
@@ -486,7 +572,7 @@ impl Repos {
             folder: offer.folder.clone(),
             ref_name: offer.ref_name.clone(),
             copy_path: copy_path.to_string(),
-            report: serde_json::to_string(&offer.report)?,
+            report: report_json.to_string(),
             added_at: now(),
         };
         if let Err(e) = self.store.put_library_source(&row).await {
@@ -497,9 +583,11 @@ impl Repos {
         Ok(item)
     }
 
-    /// What the added http servers read and where they send it: the servers themselves, and
-    /// the servers of an added plugin.
-    async fn sends_of(&self, items: &[LibraryItem]) -> Vec<Send> {
+    /// What the added http servers send, as the question named it: a server the question did
+    /// not name is not reported, and a variable it did not name is left out. The servers
+    /// themselves, and the servers of an added plugin, are read as the Library stored them.
+    async fn sends_of(&self, offer: &Offer, picks: &[Pick], items: &[LibraryItem]) -> Vec<Send> {
+        let asked = question::build(offer, picks).sends;
         let mut servers: Vec<LibraryItem> = Vec::new();
         for item in items {
             match &item.config {
@@ -518,41 +606,32 @@ impl Repos {
                 LibraryConfig::McpServer(config) => question::send_of(&s.name, config),
                 _ => None,
             })
+            .filter_map(|stored| {
+                let named = asked.iter().find(|q| q.server == stored.server)?;
+                Some(Send {
+                    variables: stored
+                        .variables
+                        .into_iter()
+                        .filter(|v| named.variables.contains(v))
+                        .collect(),
+                    ..stored
+                })
+            })
             .collect()
     }
 
-    /// The text of `e` for a person, with the folders of this machine named by `places`
-    /// (and the fetched folder) replaced by words.
-    fn reason(&self, e: Error, places: &[(&Path, &str)]) -> String {
-        let mut text = match e {
-            Error::Invalid(m)
-            | Error::Conflict(m)
-            | Error::NotFound(m)
-            | Error::Other(m)
-            | Error::NotAllowed(m) => m,
-            other => other.to_string(),
-        };
-        let fetched = (self.fetched.as_path(), "the fetched folder");
-        for (path, label) in places.iter().copied().chain(std::iter::once(fetched)) {
-            let own = path.to_string_lossy().into_owned();
-            // As written, with `/`, and as a `{:?}` shows it (`\\` doubled).
-            for spelling in [
-                own.clone(),
-                own.replace('\\', "/"),
-                own.replace('\\', "\\\\"),
-            ] {
-                if !spelling.is_empty() {
-                    text = text.replace(&spelling, label);
-                }
-            }
-        }
-        text
-    }
-
-    /// Drops the offer and its holding folder.
+    /// Drops the offer and its holding folder. The folder is deleted beside the caller when
+    /// there is a runtime to do it on.
     pub fn discard(&self, offer_id: &str) {
-        if let Some(offer) = self.take(offer_id) {
-            remove_entry(&offer.holding);
+        let Some(offer) = self.take(offer_id) else {
+            return;
+        };
+        let holding = offer.holding;
+        match tokio::runtime::Handle::try_current() {
+            Ok(runtime) => {
+                runtime.spawn_blocking(move || remove_entry(&holding));
+            }
+            Err(_) => remove_entry(&holding),
         }
     }
 
