@@ -12,7 +12,7 @@ use crate::fetch::found::FoundKind;
 use crate::fetch::{parse_link, Finding, Report};
 use crate::kit::plugin::read_plugin;
 use crate::library::{LibraryConfig, LibraryItem, McpServerConfig};
-use crate::store::ItemSource;
+use crate::store::{ItemSource, Store};
 use crate::{Error, Result};
 
 const PINNED: &str =
@@ -34,8 +34,9 @@ pub struct UpdateOffer {
 enum Stop {
     /// Nothing was changed; the offer may be tried again.
     Refused(Error),
-    /// Some items moved and one did not; the offer is spent. The path is the old copy.
-    Partial(Error, String),
+    /// Some items moved and one did not; the offer is spent. The path is the old copy, the items
+    /// are every sibling of the update.
+    Partial(Error, String, Vec<LibraryItem>),
 }
 
 impl From<Error> for Stop {
@@ -160,7 +161,7 @@ impl Repos {
                 Self::drop_holdings(pushed_out).await;
                 Err(e)
             }
-            Err(Stop::Partial(e, _)) => {
+            Err(Stop::Partial(e, _, _)) => {
                 let e = self.safe(e, &places);
                 Self::drop_holdings(vec![offer]).await;
                 Err(e)
@@ -182,13 +183,13 @@ impl Repos {
         let done = self.update_locked(item_id, offer, &report_json).await;
         drop(guard);
         match done {
-            Ok((items, old)) => {
-                self.library.delete_unused_copy(&old).await;
+            Ok((items, old, all)) => {
+                self.delete_old_copy(&old, &all).await;
                 Ok(items)
             }
-            Err(Stop::Partial(e, old)) => {
-                self.library.delete_unused_copy(&old).await;
-                Err(Stop::Partial(e, old))
+            Err(Stop::Partial(e, old, all)) => {
+                self.delete_old_copy(&old, &all).await;
+                Err(Stop::Partial(e, old, all))
             }
             Err(refused) => Err(refused),
         }
@@ -200,7 +201,7 @@ impl Repos {
         item_id: &str,
         offer: &Offer,
         report_json: &str,
-    ) -> std::result::Result<(Vec<LibraryItem>, String), Stop> {
+    ) -> std::result::Result<(Vec<LibraryItem>, String, Vec<LibraryItem>), Stop> {
         let row = self.source_of(item_id).await?;
         if row.ref_name.is_none() {
             return Err(Error::Invalid(PINNED.into()).into());
@@ -240,9 +241,10 @@ impl Repos {
         // config to the new copy. The new copy goes only when nothing stored names it, and the
         // old copy only when no row does (`delete_unused_copy`, after the lock is released).
         let mut moved: Vec<LibraryItem> = Vec::new();
-        let mut siblings: Vec<LibraryItem> = Vec::new();
+        let all: Vec<LibraryItem> = prepared.iter().map(|(_, item, _)| item.clone()).collect();
+        let mut reached: Vec<LibraryItem> = Vec::new();
         for (source, item, config) in prepared {
-            siblings.push(item.clone());
+            reached.push(item.clone());
             match self
                 .move_one(&source, &item, config, offer, &copy_path, report_json)
                 .await
@@ -250,7 +252,7 @@ impl Repos {
                 Ok(updated) => moved.push(updated),
                 Err((e, stuck)) => {
                     let why = text_of(self.safe(e, &[(&copy_dir, "the copy")]));
-                    if made && !self.copy_is_named(&copy_path, &siblings).await {
+                    if made && !copy_is_named(&self.store, &copy_path, &reached).await {
                         let _ = tokio::fs::remove_dir_all(&copy_dir).await;
                     }
                     if moved.is_empty() && !stuck {
@@ -265,40 +267,36 @@ impl Repos {
                         let names: Vec<&str> = moved.iter().map(|i| i.name.as_str()).collect();
                         format!("Updated {}. ", names.join(", "))
                     };
-                    let reads = if stuck {
-                        " It now reads the new commit."
+                    let message = if stuck {
+                        format!(
+                            "{done}{} moved to the new commit, but its servers could not all be \
+                             set up: {why}. Open it in the Library and refresh it.",
+                            item.name
+                        )
                     } else {
-                        ""
+                        format!(
+                            "{done}{} could not be updated: {why}. Update it again.",
+                            item.name
+                        )
                     };
                     return Err(Stop::Partial(
-                        Error::Other(format!(
-                            "{done}{} could not be updated: {why}.{reads} Update it again.",
-                            item.name
-                        )),
+                        Error::Other(message),
                         row.copy_path.clone(),
+                        all,
                     ));
                 }
             }
         }
-        Ok((moved, row.copy_path))
+        Ok((moved, row.copy_path, all))
     }
 
-    /// Whether anything stored names the copy: a row, or the stored config of one of `items`
-    /// (read again now).
-    async fn copy_is_named(&self, copy_path: &str, items: &[LibraryItem]) -> bool {
-        match self.store.library_sources_of_copy(copy_path).await {
-            Ok(rows) if rows.is_empty() => {}
-            // A row, or not knowing: the copy stays.
-            _ => return true,
+    /// Deletes the old copy unless something stored still names it: a row (which
+    /// `delete_unused_copy` checks itself), or the stored config of a sibling or of a server
+    /// its plugin owns.
+    async fn delete_old_copy(&self, old: &str, siblings: &[LibraryItem]) {
+        if !copy_is_named(&self.store, old, siblings).await {
+            self.library.delete_unused_copy(old).await;
         }
-        for item in items {
-            match self.store.get_library_item(&item.id).await {
-                Ok(now) if names_copy(&now.config, copy_path) => return true,
-                Ok(_) | Err(Error::NotFound(_)) => {}
-                Err(_) => return true,
-            }
-        }
-        false
     }
 
     /// The config `item` would have in the new copy, or why it cannot move.
@@ -406,6 +404,32 @@ impl Repos {
     }
 }
 
+/// Whether anything stored names the copy: a row, the stored config of one of `items` (read
+/// again now), or the stored config of a server one of them owns (a plugin's servers are
+/// written with the plugin's folder in their commands). Not knowing counts as named.
+pub(super) async fn copy_is_named(store: &Store, copy_path: &str, items: &[LibraryItem]) -> bool {
+    match store.library_sources_of_copy(copy_path).await {
+        Ok(rows) if rows.is_empty() => {}
+        _ => return true,
+    }
+    for item in items {
+        let mut stored = Vec::new();
+        match store.get_library_item(&item.id).await {
+            Ok(now) => stored.push(now),
+            Err(Error::NotFound(_)) => {}
+            Err(_) => return true,
+        }
+        match store.owned_library_items(&item.id).await {
+            Ok(owned) => stored.extend(owned),
+            Err(_) => return true,
+        }
+        if stored.iter().any(|i| names_copy(&i.config, copy_path)) {
+            return true;
+        }
+    }
+    false
+}
+
 /// Whether `config` reads the folder `copy_path` or something inside it.
 fn names_copy(config: &LibraryConfig, copy_path: &str) -> bool {
     let inside = |text: &str| {
@@ -428,5 +452,58 @@ fn names_copy(config: &LibraryConfig, copy_path: &str) -> bool {
                 || env.values().any(|v| inside(v))
         }
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::library::PluginConfig;
+
+    #[tokio::test]
+    async fn a_copy_named_by_a_plugins_own_server_is_named() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("dots.db")).await.unwrap();
+        let (old, new) = (
+            "/fetched/acme-x-aaaaaaaaaaaa",
+            "/fetched/acme-x-bbbbbbbbbbbb",
+        );
+        let plugin = store
+            .add_library_item(
+                "p",
+                &LibraryConfig::Plugin(PluginConfig {
+                    path: old.into(),
+                    installed_id: None,
+                    run_hooks: false,
+                }),
+                None,
+            )
+            .await
+            .unwrap();
+        // Its own server was moved to the other copy; the plugin itself is on the old one.
+        store
+            .add_library_item(
+                "p-server",
+                &LibraryConfig::McpServer(McpServerConfig::Stdio {
+                    command: "node".into(),
+                    args: vec![format!("{new}/srv.js")],
+                    cwd: None,
+                    env: Default::default(),
+                }),
+                Some(&plugin.id),
+            )
+            .await
+            .unwrap();
+        let items = [plugin];
+        assert!(
+            copy_is_named(&store, old, &items).await,
+            "the plugin's folder"
+        );
+        assert!(
+            copy_is_named(&store, new, &items).await,
+            "its server's command"
+        );
+        assert!(!copy_is_named(&store, "/fetched/acme-x-cccccccccccc", &items).await);
+        assert!(!copy_is_named(&store, new, &[]).await);
     }
 }

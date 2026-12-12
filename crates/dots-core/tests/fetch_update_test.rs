@@ -17,6 +17,7 @@ use dots_core::library::{
 use dots_core::Error;
 use serde_json::json;
 
+const SHA3: &str = "3c4d5e6f1a2b3c4d5e6f1a2b3c4d5e6f1a2b3c4d";
 const COPY2: &str = "acme-house-tools-2b3c4d5e6f1a";
 const SERVERS: &str = "acme-servers-1a2b3c4d5e6f";
 const SERVERS2: &str = "acme-servers-2b3c4d5e6f1a";
@@ -1047,8 +1048,16 @@ async fn an_item_that_cannot_be_put_back_follows_the_new_copy_with_its_row() {
         .await
         .unwrap_err();
     let text = err.to_string();
-    assert!(text.contains("house-tools could not be updated"), "{text}");
-    assert!(text.ends_with("Update it again."), "{text}");
+    assert!(
+        text.starts_with(
+            "house-tools moved to the new commit, but its servers could not all be set up: "
+        ),
+        "{text}"
+    );
+    assert!(
+        text.ends_with(". Open it in the Library and refresh it."),
+        "{text}"
+    );
     // Row and config agree on the new copy, which exists.
     let row = rig.store.library_source(&item.id).await.unwrap().unwrap();
     assert_eq!(row.copy_path, rig.copy_path(COPY2));
@@ -1124,14 +1133,22 @@ async fn only_items_of_the_same_ref_move() {
         .expect("the tag moved");
     assert_eq!(later.items, vec!["house-tools-tag".to_string()]);
 
-    // An offer read from another ref of the repository is not an update of the branch item.
+    // An offer read from another ref of the repository is not an update of the branch item,
+    // even at a commit the branch item is not on (so that only the ref can refuse it).
+    rig.fake.tag("acme", "house-tools", "v1", SHA3);
+    rig.fake.archive(
+        "acme",
+        "house-tools",
+        SHA3,
+        common::fake_github::tar_gz(SHA3, &entries(&tools_v2())),
+    );
     let other = rig
         .repos
         .read("https://github.com/acme/house-tools/tree/v1")
         .await
         .unwrap();
     assert_eq!(other.ref_name.as_deref(), Some("v1"));
-    rig.fake.branch("acme", "house-tools", "main", SHA);
+    assert_ne!(other.commit, moved.commit);
     let err = rig
         .repos
         .update(&branch.id, &other.id, &answer(&other))
