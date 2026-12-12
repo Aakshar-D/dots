@@ -22,13 +22,23 @@ const NOT_FETCHED: &str = "This item was not added from GitHub.";
 const NOT_AN_UPDATE: &str = "This read is not an update of that item.";
 
 /// What a check for an update found: the new commit read as any link is, the warnings that are
-/// new since the stored report, and the Library names of the items that move together.
+/// new since the stored report, and the items that move together.
 #[derive(Serialize, Clone, PartialEq, Debug)]
 pub struct UpdateOffer {
     pub offer: RepoOffer,
     pub new_warnings: Vec<Finding>,
-    /// Library names, sorted.
-    pub items: Vec<String>,
+    /// Sorted by name. Each item's `key` and `name` are the pick `Repos::question` takes for it
+    /// on this offer, so the update's question is built from the offer alone.
+    pub items: Vec<UpdateItem>,
+}
+
+/// An item an update moves: its Library id and name, and its key in the repository.
+#[derive(Serialize, Clone, PartialEq, Eq, Debug)]
+pub struct UpdateItem {
+    pub id: String,
+    /// What it is in the repository, as `Found.key`: `plugin:<folder>`, `server:<file>#<name>`.
+    pub key: String,
+    pub name: String,
 }
 
 /// Why an update stopped.
@@ -106,17 +116,21 @@ impl Repos {
         }
     }
 
-    /// The names of the items an update of `row` would move, and the warnings of `report` that
-    /// the stored report of `row` lacks (all of them when it cannot be read).
+    /// The items an update of `row` would move, and the warnings of `report` that the stored
+    /// report of `row` lacks (all of them when it cannot be read).
     async fn what_moves(
         &self,
         row: &ItemSource,
         report: &Report,
-    ) -> Result<(Vec<String>, Vec<Finding>)> {
+    ) -> Result<(Vec<UpdateItem>, Vec<Finding>)> {
         let items = siblings(self, row)
             .await?
             .into_iter()
-            .map(|(_, item)| item.name)
+            .map(|(source, item)| UpdateItem {
+                id: item.id,
+                key: source.item_key,
+                name: item.name,
+            })
             .collect();
         let stored: HashSet<(String, String, String)> =
             match serde_json::from_str::<Report>(&row.report) {

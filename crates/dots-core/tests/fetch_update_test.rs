@@ -9,7 +9,7 @@ use std::path::PathBuf;
 
 use common::fake_mcp::FakeMcp;
 use common::fetch_rig::{answer, not_found_text, pick, Rig, AGAIN, COPY, SHA, SHA2};
-use dots_core::fetch::service::{Answer, RepoOffer};
+use dots_core::fetch::service::{Answer, Pick, RepoOffer, UpdateOffer};
 use dots_core::library::{
     CatalogStatus, LibraryConfig, LibraryItem, McpCatalog, McpServerConfig, PluginConfig,
     PERSONAL_SCOPE,
@@ -129,7 +129,13 @@ async fn check(rig: &Rig, item: &LibraryItem) -> (RepoOffer, Vec<String>) {
         .await
         .unwrap()
         .expect("a new commit");
-    (update.offer, update.items)
+    let names = names_of(&update);
+    (update.offer, names)
+}
+
+/// The Library names of the items an update moves.
+fn names_of(update: &UpdateOffer) -> Vec<String> {
+    update.items.iter().map(|i| i.name.clone()).collect()
 }
 
 /// What an update must not have touched: every item, every row, every name under `fetched`.
@@ -242,7 +248,7 @@ async fn a_new_commit_gives_an_offer_with_what_is_new() {
         .expect("a new commit");
     assert_eq!(update.offer.commit, SHA2);
     assert_eq!(update.offer.ref_name.as_deref(), Some("main"));
-    assert_eq!(update.items, vec!["house-tools".to_string()]);
+    assert_eq!(names_of(&update), vec!["house-tools".to_string()]);
     // Only what the stored report lacks: the second hook, not the first.
     let new: Vec<&str> = update
         .new_warnings
@@ -463,7 +469,7 @@ async fn siblings_on_one_copy_move_together() {
             .unwrap()
             .expect("a new commit");
         assert_eq!(
-            update.items,
+            names_of(&update),
             vec!["house-mail".to_string(), "house-search".to_string()]
         );
         let moved = rig
@@ -1103,7 +1109,7 @@ async fn only_items_of_the_same_ref_move() {
         .await
         .unwrap()
         .expect("a new commit");
-    assert_eq!(update.items, vec!["house-tools".to_string()]);
+    assert_eq!(names_of(&update), vec!["house-tools".to_string()]);
     let tag_before = rig.store.get_library_item(&tag.id).await.unwrap();
     rig.repos
         .update(&branch.id, &update.offer.id, &answer(&update.offer))
@@ -1131,7 +1137,7 @@ async fn only_items_of_the_same_ref_move() {
         .await
         .unwrap()
         .expect("the tag moved");
-    assert_eq!(later.items, vec!["house-tools-tag".to_string()]);
+    assert_eq!(names_of(&later), vec!["house-tools-tag".to_string()]);
 
     // An offer read from another ref of the repository is not an update of the branch item,
     // even at a commit the branch item is not on (so that only the ref can refuse it).
@@ -1292,4 +1298,37 @@ async fn a_refusal_shows_the_repositorys_reason_escaped_and_cut() {
     assert!(text.contains("one can no longer be added"), "{text:.300}");
     assert!(!text.chars().any(common::fetch_rig::unseen), "{text:.300}");
     assert!(text.chars().count() < 700, "{}", text.chars().count());
+}
+
+#[tokio::test]
+async fn the_update_question_is_built_from_the_offer_alone() {
+    let rig = Rig::new().await;
+    let v1 = json!({"mcpServers": {"one": {"url": "https://x.test/mcp"}}}).to_string();
+    rig.serve("servers", SHA, &[(".mcp.json", &v1)]);
+    let items = add(&rig, "servers", &[("server:.mcp.json#one", "one")]).await;
+    // The new commit sends a variable it did not send before.
+    let v2 = json!({"mcpServers": {"one": {"url": "https://x.test/mcp",
+        "headers": {"Authorization": "Bearer ${HOUSE_TOKEN}"}}}})
+    .to_string();
+    rig.serve("servers", SHA2, &[(".mcp.json", &v2)]);
+    let update = rig
+        .repos
+        .update_check(&items[0].id)
+        .await
+        .unwrap()
+        .expect("a new commit");
+    assert_eq!(update.items.len(), 1);
+    assert_eq!(update.items[0].id, items[0].id);
+    assert_eq!(update.items[0].key, "server:.mcp.json#one");
+    let picks: Vec<Pick> = update
+        .items
+        .iter()
+        .map(|i| pick(&i.key, &i.name))
+        .collect();
+    let question = rig.repos.question(&update.offer.id, &picks).unwrap();
+    assert_eq!(question.adds, vec!["MCP server one".to_string()]);
+    assert_eq!(question.sends.len(), 1, "{question:?}");
+    assert_eq!(question.sends[0].server, "one");
+    assert_eq!(question.sends[0].variables, vec!["HOUSE_TOKEN".to_string()]);
+    assert_eq!(question.sends[0].origin, "https://x.test");
 }

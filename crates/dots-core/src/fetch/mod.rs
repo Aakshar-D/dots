@@ -20,7 +20,7 @@ pub use review::{
 pub use rules::{check, report_hash, GROUPS};
 pub use service::{
     copy_name, AddQuestion, Added, Answer, Fixed, Pick, Pinned, RepoOffer, Repos, Send,
-    UpdateOffer, GITHUB_ONLY, MAX_OFFERS,
+    UpdateItem, UpdateOffer, GITHUB_ONLY, MAX_OFFERS,
 };
 
 /// One thing the rule check found: a rule, the group it is shown under (`"block"` for a block),

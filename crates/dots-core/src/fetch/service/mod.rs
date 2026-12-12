@@ -21,7 +21,7 @@ use serde::{Deserialize, Serialize};
 pub use self::copy::copy_name;
 pub use self::pinned::{Pinned, GITHUB_ONLY};
 pub use self::question::{AddQuestion, Fixed, Send};
-pub use self::update::UpdateOffer;
+pub use self::update::{UpdateItem, UpdateOffer};
 use crate::engine::claude::once::OnceRunner;
 use crate::fetch::found::{find, CannotAdd, Found, FoundKind, ServerFiles};
 use crate::fetch::review::{review as ask_model, ReviewNote};
