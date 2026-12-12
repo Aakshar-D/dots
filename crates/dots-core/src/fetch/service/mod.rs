@@ -20,7 +20,7 @@ use serde::{Deserialize, Serialize};
 
 pub use self::copy::copy_name;
 pub use self::pinned::{Pinned, GITHUB_ONLY};
-pub use self::question::{AddQuestion, Fixed, Send};
+pub use self::question::{AddQuestion, CommandLine, Fixed, GroupCount, Sends};
 pub use self::update::{UpdateItem, UpdateOffer};
 use crate::engine::claude::once::OnceRunner;
 use crate::fetch::found::{find, CannotAdd, Found, FoundKind, ServerFiles};
@@ -74,13 +74,20 @@ pub struct Answer {
     pub report_hash: String,
 }
 
-/// What an add did. `not_added` is (the name picked, why). `sends` is what the added http
-/// servers read and where they send it, for the origins to be recorded after the yes.
+/// A pick that was not added: the name picked, and why.
+#[derive(Serialize, Clone, PartialEq, Eq, Debug)]
+pub struct NotAdded {
+    pub name: String,
+    pub why: String,
+}
+
+/// What an add did. `sends` is what the added http servers read and where they send it, for the
+/// origins to be recorded after the yes.
 #[derive(Serialize, Clone, PartialEq, Debug)]
 pub struct Added {
     pub items: Vec<LibraryItem>,
-    pub not_added: Vec<(String, String)>,
-    pub sends: Vec<Send>,
+    pub not_added: Vec<NotAdded>,
+    pub sends: Vec<Sends>,
 }
 
 #[derive(Clone)]
@@ -414,12 +421,15 @@ impl Repos {
         // Before anything is added, so that a failure here leaves nothing behind.
         let report_json = serde_json::to_string(&offer.report)?;
 
-        let mut not_added: Vec<(String, String)> = Vec::new();
+        let mut not_added: Vec<NotAdded> = Vec::new();
         let mut wanted: Vec<(&Pick, &Found)> = Vec::new();
         for pick in picks {
             match offer.findings.found.iter().find(|f| f.key == pick.key) {
                 Some(found) => wanted.push((pick, found)),
-                None => not_added.push((show(&pick.name, NAME_SHOWN), NOT_READ.into())),
+                None => not_added.push(NotAdded {
+                    name: show(&pick.name, NAME_SHOWN),
+                    why: NOT_READ.into(),
+                }),
             }
         }
         if wanted.is_empty() {
@@ -454,10 +464,10 @@ impl Repos {
                 Ok(item) => items.push(item),
                 Err(e) => {
                     let why = self.safe(e, &[(&copy_dir, "the copy")]);
-                    not_added.push((
-                        show(&pick.name, NAME_SHOWN),
-                        show(&text_of(why), TEXT_SHOWN),
-                    ));
+                    not_added.push(NotAdded {
+                        name: show(&pick.name, NAME_SHOWN),
+                        why: show(&text_of(why), TEXT_SHOWN),
+                    });
                 }
             }
         }
@@ -642,7 +652,7 @@ impl Repos {
     /// What the added http servers send, as the question named it: a server the question did
     /// not name is not reported, and a variable it did not name is left out. The servers
     /// themselves, and the servers of an added plugin, are read as the Library stored them.
-    async fn sends_of(&self, offer: &Offer, picks: &[Pick], items: &[LibraryItem]) -> Vec<Send> {
+    async fn sends_of(&self, offer: &Offer, picks: &[Pick], items: &[LibraryItem]) -> Vec<Sends> {
         let asked = question::build(offer, picks).sends;
         let mut servers: Vec<LibraryItem> = Vec::new();
         for item in items {
@@ -664,7 +674,7 @@ impl Repos {
             })
             .filter_map(|stored| {
                 let named = asked.iter().find(|q| q.server == stored.server)?;
-                Some(Send {
+                Some(Sends {
                     variables: stored
                         .variables
                         .into_iter()

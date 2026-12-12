@@ -18,7 +18,7 @@ const ROOT: &str = "${CLAUDE_PLUGIN_ROOT}";
 
 /// An http server and what it sends: the variables it reads, to the origin its address reaches.
 #[derive(Serialize, Clone, PartialEq, Debug)]
-pub struct Send {
+pub struct Sends {
     pub server: String,
     pub variables: Vec<String>,
     pub origin: String,
@@ -32,6 +32,20 @@ pub struct Fixed {
     pub names: Vec<String>,
 }
 
+/// A group of the report and the number of its warnings.
+#[derive(Serialize, Clone, PartialEq, Eq, Debug)]
+pub struct GroupCount {
+    pub group: String,
+    pub count: usize,
+}
+
+/// A stdio server and its command line: the command, then each argument.
+#[derive(Serialize, Clone, PartialEq, Eq, Debug)]
+pub struct CommandLine {
+    pub server: String,
+    pub line: Vec<String>,
+}
+
 /// What a person is asked before the yes.
 #[derive(Serialize, Clone, PartialEq, Debug)]
 pub struct AddQuestion {
@@ -39,13 +53,13 @@ pub struct AddQuestion {
     pub commit: String,
     /// The picked names with their kind: `plugin house-tools`, `MCP server one`.
     pub adds: Vec<String>,
-    /// The report's warnings: (group, count) in `GROUPS` order, zeros left out.
-    pub warnings: Vec<(String, usize)>,
+    /// The report's warnings by group, in `GROUPS` order, zeros left out.
+    pub warnings: Vec<GroupCount>,
     /// Each stdio server, a picked plugin's included: its name and its command line as it will
     /// be stored, with the copy's folder shown as `${CLAUDE_PLUGIN_ROOT}`.
-    pub commands: Vec<(String, Vec<String>)>,
+    pub commands: Vec<CommandLine>,
     /// Each http server, a picked plugin's included.
-    pub sends: Vec<Send>,
+    pub sends: Vec<Sends>,
     /// Each server (a picked plugin's included) with env keys or headers that are fixed text,
     /// sorted by name; a server with none is left out.
     pub fixed: Vec<Fixed>,
@@ -69,7 +83,7 @@ fn fixed_names(config: &McpServerConfig, root: &str) -> Vec<String> {
 /// address (`scheme://host[:port]`). An address that is only known once its variables are read
 /// says so. `None` for a stdio server. Names and the origin are shown as a repository's text
 /// is: escaped and cut.
-pub(super) fn send_of(server: &str, config: &McpServerConfig) -> Option<Send> {
+pub(super) fn send_of(server: &str, config: &McpServerConfig) -> Option<Sends> {
     let McpServerConfig::Http { url, .. } = config else {
         return None;
     };
@@ -77,7 +91,7 @@ pub(super) fn send_of(server: &str, config: &McpServerConfig) -> Option<Send> {
         Ok(origin) => show(&origin.ascii, TEXT_SHOWN),
         Err(_) => "an address its variables decide".to_string(),
     };
-    Some(Send {
+    Some(Sends {
         server: show(server, NAME_SHOWN),
         variables: config
             .variables()
@@ -163,7 +177,10 @@ pub(super) fn build(offer: &Offer, picks: &[Pick]) -> AddQuestion {
                 });
             }
             if let Some(line) = command_line(&config, &root) {
-                commands.push((show(&name, NAME_SHOWN), line));
+                commands.push(CommandLine {
+                    server: show(&name, NAME_SHOWN),
+                    line,
+                });
             } else if let Some(send) = send_of(&name, &config) {
                 sends.push(send);
             }
@@ -178,7 +195,10 @@ pub(super) fn build(offer: &Offer, picks: &[Pick]) -> AddQuestion {
                 .iter()
                 .filter(|w| w.group == *group)
                 .count();
-            (count > 0).then(|| (group.to_string(), count))
+            (count > 0).then(|| GroupCount {
+                group: group.to_string(),
+                count,
+            })
         })
         .collect();
     AddQuestion {

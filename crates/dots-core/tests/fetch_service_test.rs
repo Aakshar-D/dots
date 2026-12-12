@@ -12,7 +12,8 @@ use common::fake_mcp::{tool, FakeMcp};
 use common::fetch_rig::{answer, not_found_text, pick, Rig, AGAIN, COPY, SHA, SHA2};
 use dots_core::fetch::review::Verdict;
 use dots_core::fetch::service::{
-    copy_name, AddQuestion, Added, Answer, Fixed, Pick, RepoOffer, Send, MAX_OFFERS,
+    copy_name, AddQuestion, Added, Answer, CommandLine, Fixed, GroupCount, NotAdded, Pick, RepoOffer,
+    Sends, MAX_OFFERS,
 };
 use dots_core::fetch::GROUPS;
 use dots_core::library::{
@@ -284,7 +285,7 @@ async fn adding_a_plugin() {
     assert_eq!(owned.len(), 1);
     // The question named the server as the Library holds it.
     assert_eq!(shown.commands.len(), 1);
-    assert_eq!(shown.commands[0].0, owned[0].name);
+    assert_eq!(shown.commands[0].server, owned[0].name);
     // The row.
     let row = rig.store.library_source(&item.id).await.unwrap().unwrap();
     assert_eq!(row.item_key, "plugin:");
@@ -610,13 +611,13 @@ async fn a_taken_name_skips_that_item_only() {
     assert_eq!(added.items.len(), 1);
     assert_eq!(added.items[0].name, "house-mail");
     assert_eq!(added.not_added.len(), 1);
-    assert_eq!(added.not_added[0].0, "house-search");
+    assert_eq!(added.not_added[0].name, "house-search");
     assert!(
-        added.not_added[0].1.contains("house-search"),
+        added.not_added[0].why.contains("house-search"),
         "{:?}",
         added.not_added
     );
-    assert!(!rig.leaks(&added.not_added[0].1));
+    assert!(!rig.leaks(&added.not_added[0].why));
     assert_eq!(rig.store.library_sources().await.unwrap().len(), 1);
 }
 
@@ -681,25 +682,25 @@ async fn the_question_names_commands_and_sends() {
     assert_eq!(q.adds, vec!["MCP server one", "MCP server two"]);
     assert_eq!(
         q.commands,
-        vec![(
-            "one".to_string(),
-            vec![
+        vec![CommandLine {
+            server: "one".to_string(),
+            line: vec![
                 "node".to_string(),
                 "${CLAUDE_PLUGIN_ROOT}/server.js".to_string(),
                 "--flag".to_string()
             ]
-        )]
+        }]
     );
     assert_eq!(
         q.sends,
-        vec![Send {
+        vec![Sends {
             server: "two".into(),
             variables: vec!["ACME_TOKEN".into()],
             origin: "https://api.acme.example".into(),
         }]
     );
     // The warnings are the report's, by group, in GROUPS order, without zeros.
-    let mut expected: Vec<(String, usize)> = Vec::new();
+    let mut expected: Vec<GroupCount> = Vec::new();
     for group in GROUPS {
         let n = offer
             .report
@@ -708,7 +709,10 @@ async fn the_question_names_commands_and_sends() {
             .filter(|w| w.group == group)
             .count();
         if n > 0 {
-            expected.push((group.to_string(), n));
+            expected.push(GroupCount {
+                group: group.to_string(),
+                count: n,
+            });
         }
     }
     assert!(!expected.is_empty(), "the fixture has a script");
@@ -744,9 +748,9 @@ async fn the_question_covers_the_servers_of_a_picked_plugin() {
         .unwrap();
     assert_eq!(q.adds, vec!["plugin house-tools"]);
     assert_eq!(q.commands.len(), 1);
-    assert!(q.commands[0].0.contains("files"), "{:?}", q.commands);
+    assert!(q.commands[0].server.contains("files"), "{:?}", q.commands);
     assert_eq!(
-        q.commands[0].1,
+        q.commands[0].line,
         vec![
             "node".to_string(),
             "${CLAUDE_PLUGIN_ROOT}/srv.js".to_string()
@@ -918,9 +922,9 @@ async fn two_picks_with_one_name_add_the_first_only() {
     };
     assert!(c.path.ends_with("search"), "{}", c.path);
     assert_eq!(added.not_added.len(), 1);
-    assert_eq!(added.not_added[0].0, "same");
+    assert_eq!(added.not_added[0].name, "same");
     assert!(
-        added.not_added[0].1.contains("already"),
+        added.not_added[0].why.contains("already"),
         "{:?}",
         added.not_added
     );
@@ -943,7 +947,10 @@ async fn a_pick_that_was_not_read_is_not_added() {
     assert_eq!(added.items.len(), 1);
     assert_eq!(
         added.not_added,
-        vec![("ghost".to_string(), "not part of what was read".to_string())]
+        vec![NotAdded {
+            name: "ghost".to_string(),
+            why: "not part of what was read".to_string()
+        }]
     );
     // Only ghosts: nothing is added, the offer stays.
     let rig2 = Rig::new().await;
@@ -1268,7 +1275,7 @@ async fn a_server_that_points_beside_the_copy_is_not_added() {
     kept.sort();
     assert_eq!(kept, ["dots1", "dots2", "fine", "okalone", "okcfg"]);
     assert_eq!(added.not_added.len(), 12, "{:?}", added.not_added);
-    for (name, why) in &added.not_added {
+    for NotAdded { name, why } in &added.not_added {
         assert!(!rig.leaks(why), "{why}");
         assert_eq!(why, "its command points outside the copy", "{name}");
     }
@@ -1325,7 +1332,7 @@ async fn a_plugin_with_a_server_that_points_beside_the_copy_is_not_added() {
     assert!(added.items.is_empty());
     assert_eq!(added.not_added.len(), 1);
     assert_eq!(
-        added.not_added[0].1,
+        added.not_added[0].why,
         "its server plugin-house-tools-out points outside the copy"
     );
     assert!(rig.items().await.is_empty());
@@ -1362,7 +1369,7 @@ async fn a_plugin_server_beside_the_copy_by_a_longer_name_is_not_added() {
             .unwrap();
         assert!(added.items.is_empty(), "{args}");
         assert_eq!(
-            added.not_added[0].1,
+            added.not_added[0].why,
             "its server plugin-house-tools-out points outside the copy"
         );
     }
@@ -1808,7 +1815,10 @@ fn the_types_a_screen_reads_are_plain_data() {
     serializes::<RepoOffer>();
     serializes::<AddQuestion>();
     serializes::<Added>();
-    serializes::<Send>();
+    serializes::<Sends>();
+    serializes::<NotAdded>();
+    serializes::<GroupCount>();
+    serializes::<CommandLine>();
 }
 
 // ---- a kit's plugin at a commit (add_pinned) ----
