@@ -946,6 +946,48 @@ async fn the_kit_report_shows_the_repositorys_reason_escaped_and_cut() {
 }
 
 #[tokio::test]
+async fn the_same_kit_again_needs_no_github() {
+    let dir = dirs();
+    let (admin_rt, picks) = repo_admin(dir.path(), "admin", "house-tools", HOUSE, SHA, false).await;
+    let path = save(&admin_rt, &picks, dir.path(), "kit").await;
+    let fake = FakeGitHub::start().await;
+    serve(&fake, SHA, &root_plugin(true), "identical");
+    let rt = start_on(dir.path(), "member", &fake).await;
+    let allow = ["fetch:house-tools"];
+    let report = rt
+        .kit_install(&path, yes(&rt, &path, true, &allow).await)
+        .await
+        .unwrap();
+    assert_eq!(names(&report.installed), [("plugin", "house-tools")]);
+    let first_why = report.installed[0].why.clone();
+    let item = plugin_item(&rt, "house-tools").await.unwrap();
+    let asked = fake.requests().len();
+
+    // Again: no request at all, and done with the stored warnings.
+    let report = rt
+        .kit_install(&path, yes(&rt, &path, false, &allow).await)
+        .await
+        .unwrap();
+    assert_eq!(names(&report.installed), [("plugin", "house-tools")]);
+    assert_eq!(report.installed[0].why, first_why);
+    assert_eq!(fake.requests().len(), asked, "{:?}", fake.requests());
+
+    // With GitHub out of reach: still done, still untouched.
+    drop(fake);
+    let report = rt
+        .kit_install(&path, yes(&rt, &path, false, &allow).await)
+        .await
+        .unwrap();
+    assert_eq!(
+        names(&report.installed),
+        [("plugin", "house-tools")],
+        "{report:?}"
+    );
+    assert!(report.skipped.is_empty(), "{report:?}");
+    assert_eq!(plugin_item(&rt, "house-tools").await.unwrap(), item);
+}
+
+#[tokio::test]
 async fn a_bare_server_repository_is_not_added_through_a_kit() {
     let dir = dirs();
     let (admin_rt, picks) = repo_admin(dir.path(), "admin", "files", HOUSE, SHA, false).await;

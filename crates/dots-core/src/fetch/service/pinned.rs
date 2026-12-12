@@ -11,7 +11,7 @@ use std::sync::Arc;
 
 use super::update::copy_is_named;
 use super::{remove_entry, text_of, Answer, Offer, Pick, Repos};
-use crate::fetch::found::{Found, FoundKind, ServerFiles};
+use crate::fetch::found::{find, Found, FoundKind, ServerFiles};
 use crate::fetch::{
     parse_link, show, Findings, LinkAt, RepoLink, Report, Resolved, NAME_SHOWN, TEXT_SHOWN,
 };
@@ -64,9 +64,11 @@ impl Repos {
     ///
     /// With `replace` (an item's id) the item must be a plugin that was added from the same
     /// repository, as the plugin picked now (its row's `item_key` is the pick's and its folder
-    /// is the root), else nothing changes. At the commit it already has it is returned as it is;
-    /// at another it moves to the new commit's copy, ends with hooks off, and its old copy goes
-    /// when nothing names it. Items that share its old copy stay where they are.
+    /// is the root), else nothing changes. At the commit it already has it is returned as it is
+    /// with its stored warning count; what `name` picks is then read from the item's own clean
+    /// copy of that commit, and nothing is asked of GitHub unless the copy cannot tell. At
+    /// another commit it moves to the new commit's copy, ends with hooks off, and its old copy
+    /// goes when nothing names it. Items that share its old copy stay where they are.
     ///
     /// Any block of the check refuses, naming the first. Warnings do not: their number is
     /// returned and the report is stored with the item's row. The holding folder is removed in
@@ -115,7 +117,31 @@ impl Repos {
         // Before any request: the item must be one this repository gave. That it is the plugin
         // that is picked now is known only once the repository has been read.
         if let Some(id) = replace {
-            self.replaceable(id, &source, name, None).await?;
+            let (_, row) = self.replaceable(id, &source, name, None).await?;
+            if row.commit == commit && row.folder.is_empty() {
+                // The item's clean copy is this commit: what `name` picks there is read from it.
+                // A copy that is gone, or that does not hold the plugin (a copy leaves `.git*`
+                // behind), cannot tell; then the commit is fetched as below.
+                let (copy, repo, wanted) = (
+                    std::path::PathBuf::from(&row.copy_path),
+                    link.repo.clone(),
+                    name.to_string(),
+                );
+                let key = tokio::task::spawn_blocking(move || {
+                    pick_plugin(&find(&copy, &repo), &wanted).map(|found| found.key.clone())
+                })
+                .await
+                .ok()
+                .flatten();
+                if let Some(key) = key {
+                    // The same refusal as below when it is another plugin of the repository.
+                    let (item, row) = self.replaceable(id, &source, name, Some(&key)).await?;
+                    return Ok(Pinned {
+                        item,
+                        warnings: warnings_of(&row.report),
+                    });
+                }
+            }
         }
         self.github
             .own_commit(&link.owner, &link.repo, commit)
