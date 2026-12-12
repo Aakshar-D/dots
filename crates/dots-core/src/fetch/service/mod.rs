@@ -8,6 +8,7 @@
 //! shown: messages name the repository, the commit and paths inside the linked folder.
 
 mod copy;
+mod pinned;
 mod question;
 mod update;
 
@@ -18,6 +19,7 @@ use std::sync::{Arc, Mutex};
 use serde::{Deserialize, Serialize};
 
 pub use self::copy::copy_name;
+pub use self::pinned::{Pinned, GITHUB_ONLY};
 pub use self::question::{AddQuestion, Fixed, Send};
 pub use self::update::UpdateOffer;
 use crate::engine::claude::once::OnceRunner;
@@ -121,7 +123,7 @@ pub struct Repos {
 }
 
 /// The words of an error.
-fn text_of(e: Error) -> String {
+pub(crate) fn text_of(e: Error) -> String {
     match e {
         Error::Invalid(m)
         | Error::Conflict(m)

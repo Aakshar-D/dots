@@ -1730,3 +1730,551 @@ fn the_types_a_screen_reads_are_plain_data() {
     serializes::<Added>();
     serializes::<Send>();
 }
+
+// ---- a kit's plugin at a commit (add_pinned) ----
+
+const SOURCE: &str = "https://github.com/acme/house-tools";
+const GITHUB_ONLY: &str = "this Sage fetches plugins from GitHub only";
+
+/// `acme/house-tools` as the default branch's history holds `sha`, with `files`.
+fn serve_in_main(rig: &Rig, sha: &str, files: &[(&str, &str)]) {
+    rig.serve("house-tools", sha, files);
+    rig.fake.compare("acme", "house-tools", sha, "identical");
+}
+
+fn invalid_text(e: Error) -> String {
+    match e {
+        Error::Invalid(m) => m,
+        other => panic!("expected Invalid, got {other:?}"),
+    }
+}
+
+async fn plugin_row(rig: &Rig, id: &str) -> dots_core::store::ItemSource {
+    rig.store.library_source(id).await.unwrap().unwrap()
+}
+
+#[tokio::test]
+async fn a_pinned_plugin_is_added_with_hooks_off_and_a_row_without_a_ref() {
+    let rig = Rig::new().await;
+    serve_in_main(&rig, SHA, &plugin_files());
+    let pinned = rig
+        .repos
+        .add_pinned("house-tools", SOURCE, SHA, None)
+        .await
+        .unwrap();
+    assert_eq!(pinned.item.name, "house-tools");
+    assert_eq!(
+        pinned.item.config,
+        LibraryConfig::Plugin(PluginConfig {
+            path: rig.copy_path(COPY),
+            installed_id: None,
+            run_hooks: false,
+        })
+    );
+    let row = plugin_row(&rig, &pinned.item.id).await;
+    assert_eq!(row.source, SOURCE);
+    assert_eq!(row.item_key, "plugin:");
+    assert_eq!(row.commit, SHA);
+    assert_eq!(row.folder, "");
+    assert_eq!(row.ref_name, None);
+    assert_eq!(row.copy_path, rig.copy_path(COPY));
+    let report: dots_core::fetch::Report = serde_json::from_str(&row.report).unwrap();
+    assert_eq!(report.commit, SHA);
+    assert!(report.blocks.is_empty());
+    assert_eq!(pinned.warnings, report.warnings.len());
+    assert!(pinned.warnings > 0, "the hook command is a warning");
+    // The plugin's own server came with it; nothing is left in the holding folder.
+    let owned = rig
+        .store
+        .owned_library_items(&pinned.item.id)
+        .await
+        .unwrap();
+    assert_eq!(owned.len(), 1);
+    assert_eq!(rig.names(), vec![COPY.to_string()]);
+    // The commit was compared with the main branch before anything was fetched.
+    let seen = rig.fake.requests();
+    let compare = seen.iter().position(|r| r.contains("/compare/")).unwrap();
+    let archive = seen.iter().position(|r| r.contains("/tar.gz/")).unwrap();
+    assert!(compare < archive, "{seen:?}");
+}
+
+#[tokio::test]
+async fn a_short_commit_is_refused() {
+    let rig = Rig::new().await;
+    serve_in_main(&rig, SHA, &plugin_files());
+    for commit in [
+        &SHA[..7],
+        &SHA[..39],
+        "not-a-commit",
+        "",
+        &SHA.replace('1', "g"),
+    ] {
+        let err = rig
+            .repos
+            .add_pinned("house-tools", SOURCE, commit, None)
+            .await
+            .unwrap_err();
+        assert_eq!(invalid_text(err), "a kit must name a full commit");
+    }
+    // Before any request, and nothing added.
+    assert!(rig.fake.requests().is_empty());
+    assert!(rig.items().await.is_empty());
+    // Upper-case hex is the same commit.
+    let pinned = rig
+        .repos
+        .add_pinned("house-tools", SOURCE, &SHA.to_uppercase(), None)
+        .await
+        .unwrap();
+    assert_eq!(plugin_row(&rig, &pinned.item.id).await.commit, SHA);
+}
+
+#[tokio::test]
+async fn only_a_bare_github_repository_is_fetched() {
+    let rig = Rig::new().await;
+    serve_in_main(&rig, SHA, &plugin_files());
+    for source in [
+        "https://gitlab.com/acme/house-tools",
+        "https://github.com/acme/house-tools/tree/main",
+        "https://github.com/acme/house-tools/commit/1a2b3c4d5e6f1a2b3c4d5e6f1a2b3c4d5e6f1a2b",
+        "https://github.com.evil.example/acme/house-tools",
+        "http://github.com/acme/house-tools",
+        "not a link",
+    ] {
+        let err = rig
+            .repos
+            .add_pinned("house-tools", source, SHA, None)
+            .await
+            .unwrap_err();
+        assert_eq!(invalid_text(err), GITHUB_ONLY, "{source}");
+    }
+    assert!(rig.fake.requests().is_empty());
+    assert!(rig.items().await.is_empty());
+}
+
+#[tokio::test]
+async fn a_commit_that_is_not_the_repositorys_own_is_refused() {
+    let rig = Rig::new().await;
+    serve_in_main(&rig, SHA, &plugin_files());
+    rig.fake.compare("acme", "house-tools", SHA2, "diverged");
+    rig.fake.archive(
+        "acme",
+        "house-tools",
+        SHA2,
+        tar_gz(SHA2, &[Entry::File("skills/s/SKILL.md", SKILL.as_bytes())]),
+    );
+    let err = rig
+        .repos
+        .add_pinned("house-tools", SOURCE, SHA2, None)
+        .await
+        .unwrap_err();
+    assert!(
+        invalid_text(err).contains("not in the main branch of acme/house-tools"),
+        "main-branch message"
+    );
+    // Nothing was downloaded.
+    assert!(rig.fake.requests().iter().all(|r| !r.contains("/tar.gz/")));
+    assert!(rig.items().await.is_empty());
+    assert!(rig.names().is_empty());
+}
+
+#[tokio::test]
+async fn a_block_anywhere_in_the_report_refuses_naming_the_first() {
+    let rig = Rig::new().await;
+    rig.fake.repo("acme", "house-tools", "main");
+    rig.fake.compare("acme", "house-tools", SHA, "identical");
+    rig.fake.archive(
+        "acme",
+        "house-tools",
+        SHA,
+        tar_gz(
+            SHA,
+            &[
+                Entry::File(".claude-plugin/plugin.json", br#"{"name":"house-tools"}"#),
+                Entry::File("skills/s/SKILL.md", SKILL.as_bytes()),
+                Entry::Symlink("docs-link", "skills/s/SKILL.md"),
+            ],
+        ),
+    );
+    let err = rig
+        .repos
+        .add_pinned("house-tools", SOURCE, SHA, None)
+        .await
+        .unwrap_err();
+    let text = invalid_text(err);
+    assert!(text.contains("link at docs-link"), "{text}");
+    assert!(rig.items().await.is_empty());
+    assert!(rig.names().is_empty());
+    assert!(!rig.leaks(&text));
+}
+
+#[tokio::test]
+async fn the_plugin_is_the_root_or_the_marketplace_entry_of_that_name() {
+    let rig = Rig::new().await;
+    serve_in_main(&rig, SHA, &market_files());
+    // The entry named so, whatever its folder.
+    let pinned = rig
+        .repos
+        .add_pinned("house-mail", SOURCE, SHA, None)
+        .await
+        .unwrap();
+    let row = plugin_row(&rig, &pinned.item.id).await;
+    assert_eq!(row.item_key, MAIL);
+    let LibraryConfig::Plugin(config) = &pinned.item.config else {
+        panic!("a plugin")
+    };
+    let mail_dir = Path::new(&rig.copy_path(COPY)).join("plugins").join("mail");
+    assert_eq!(config.path, mail_dir.to_string_lossy());
+    // Not an entry: not added, and nothing made.
+    let err = rig
+        .repos
+        .add_pinned("house-none", SOURCE, SHA, None)
+        .await
+        .unwrap_err();
+    assert_eq!(not_found_text(err), "house-none is not in that repository");
+    assert_eq!(rig.items().await.len(), 1);
+    // A root plugin of another name, with nothing else around it, is the one.
+    let rig = Rig::new().await;
+    serve_in_main(&rig, SHA, &plugin_files());
+    let pinned = rig
+        .repos
+        .add_pinned("kit-name", SOURCE, SHA, None)
+        .await
+        .unwrap();
+    assert_eq!(pinned.item.name, "kit-name");
+    assert_eq!(plugin_row(&rig, &pinned.item.id).await.item_key, "plugin:");
+}
+
+#[tokio::test]
+async fn a_bare_server_repository_is_not_added_through_a_kit() {
+    let rig = Rig::new().await;
+    serve_in_main(&rig, SHA, &server_files());
+    for name in ["one", "two", "house-tools"] {
+        let err = rig
+            .repos
+            .add_pinned(name, SOURCE, SHA, None)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            not_found_text(err),
+            format!("{name} is not in that repository")
+        );
+    }
+    assert!(rig.items().await.is_empty());
+    assert!(rig.names().is_empty());
+}
+
+#[tokio::test]
+async fn the_holding_folder_is_gone_after_every_outcome() {
+    let rig = Rig::new().await;
+    let no_dot = |rig: &Rig| {
+        let dots: Vec<String> = rig
+            .names()
+            .into_iter()
+            .filter(|n| n.starts_with('.'))
+            .collect();
+        assert!(dots.is_empty(), "left behind: {dots:?}");
+    };
+    // Success.
+    serve_in_main(&rig, SHA, &plugin_files());
+    rig.repos
+        .add_pinned("house-tools", SOURCE, SHA, None)
+        .await
+        .unwrap();
+    no_dot(&rig);
+    // Not found in the repository.
+    rig.serve_as("acme", "market", SHA, &market_files());
+    rig.fake.compare("acme", "market", SHA, "identical");
+    let err = rig
+        .repos
+        .add_pinned("nope", "https://github.com/acme/market", SHA, None)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, Error::NotFound(_)), "{err:?}");
+    no_dot(&rig);
+    // A name that is taken.
+    let _ = rig
+        .repos
+        .add_pinned("house-tools", SOURCE, SHA, None)
+        .await
+        .unwrap_err();
+    no_dot(&rig);
+    // A fork commit, before the download.
+    rig.fake.compare("acme", "house-tools", SHA2, "ahead");
+    let _ = rig
+        .repos
+        .add_pinned("other", SOURCE, SHA2, None)
+        .await
+        .unwrap_err();
+    no_dot(&rig);
+    // A block.
+    let third = "3c4d5e6f1a2b3c4d5e6f1a2b3c4d5e6f1a2b3c4d";
+    rig.fake.compare("acme", "house-tools", third, "behind");
+    rig.fake.archive(
+        "acme",
+        "house-tools",
+        third,
+        tar_gz(
+            third,
+            &[
+                Entry::File("skills/s/SKILL.md", SKILL.as_bytes()),
+                Entry::Symlink("l", "skills"),
+            ],
+        ),
+    );
+    let _ = rig
+        .repos
+        .add_pinned("other", SOURCE, third, None)
+        .await
+        .unwrap_err();
+    no_dot(&rig);
+    // Nor does it count as an offer: a fifth read keeps the four before it.
+    assert!(rig.holding().is_empty());
+}
+
+#[tokio::test]
+async fn a_taken_name_is_an_error_and_leaves_no_new_copy() {
+    let rig = Rig::new().await;
+    serve_in_main(&rig, SHA, &plugin_files());
+    let folder = rig.dir.path().join("mine");
+    std::fs::create_dir_all(&folder).unwrap();
+    rig.library
+        .add(
+            "house-tools",
+            LibraryConfig::Plugin(PluginConfig {
+                path: folder.to_string_lossy().into_owned(),
+                installed_id: None,
+                run_hooks: false,
+            }),
+            None,
+        )
+        .await
+        .unwrap();
+    let err = rig
+        .repos
+        .add_pinned("house-tools", SOURCE, SHA, None)
+        .await
+        .unwrap_err();
+    assert!(!rig.leaks(&err.to_string()), "{err}");
+    assert!(
+        rig.names().is_empty(),
+        "the copy this call made is taken back"
+    );
+    assert_eq!(rig.items().await.len(), 1);
+}
+
+/// A plugin added by hand: no row.
+async fn by_hand(rig: &Rig, name: &str) -> dots_core::library::LibraryItem {
+    let folder = rig.dir.path().join(format!("hand-{name}"));
+    std::fs::create_dir_all(&folder).unwrap();
+    rig.library
+        .add(
+            name,
+            LibraryConfig::Plugin(PluginConfig {
+                path: folder.to_string_lossy().into_owned(),
+                installed_id: None,
+                run_hooks: false,
+            }),
+            None,
+        )
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn a_kit_cannot_replace_an_item_from_elsewhere() {
+    let rig = Rig::new().await;
+    serve_in_main(&rig, SHA, &plugin_files());
+    let hand = by_hand(&rig, "house-tools").await;
+    // Added from another repository.
+    rig.serve_as("acme", "other", SHA2, &plugin_files());
+    let other_offer = rig.repos.read("https://github.com/acme/other").await;
+    let other_offer = other_offer.unwrap();
+    let added = rig
+        .repos
+        .add(
+            &other_offer.id,
+            &[pick("plugin:", "elsewhere")],
+            &answer(&other_offer),
+        )
+        .await
+        .unwrap();
+    let elsewhere = added.items[0].clone();
+    let before = rig.items().await;
+    let rows_before = rig.store.library_sources().await.unwrap();
+    for id in [&hand.id, &elsewhere.id] {
+        let err = rig
+            .repos
+            .add_pinned("house-tools", SOURCE, SHA, Some(id))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            invalid_text(err),
+            "house-tools in the Library was not added from that repository"
+        );
+    }
+    // A name that is no item at all.
+    let err = rig
+        .repos
+        .add_pinned("house-tools", SOURCE, SHA, Some("no-such-id"))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, Error::NotFound(_) | Error::Invalid(_)),
+        "{err:?}"
+    );
+    assert_eq!(rig.items().await, before);
+    assert_eq!(rig.store.library_sources().await.unwrap(), rows_before);
+}
+
+fn switch_hooks(item: &dots_core::library::LibraryItem, on: bool) -> LibraryConfig {
+    let LibraryConfig::Plugin(plugin) = &item.config else {
+        panic!("a plugin")
+    };
+    LibraryConfig::Plugin(PluginConfig {
+        run_hooks: on,
+        ..plugin.clone()
+    })
+}
+
+#[tokio::test]
+async fn the_same_commit_leaves_an_item_as_it_is_and_another_moves_only_it() {
+    let rig = Rig::new().await;
+    // Two plugins of one marketplace on one copy, added from the branch link.
+    serve_in_main(&rig, SHA, &market_files());
+    let offer = rig.read("house-tools").await;
+    let added = rig
+        .repos
+        .add(
+            &offer.id,
+            &[pick(SEARCH, "house-search"), pick(MAIL, "house-mail")],
+            &answer(&offer),
+        )
+        .await
+        .unwrap();
+    let search = added
+        .items
+        .iter()
+        .find(|i| i.name == "house-search")
+        .unwrap()
+        .clone();
+    let mail = added
+        .items
+        .iter()
+        .find(|i| i.name == "house-mail")
+        .unwrap()
+        .clone();
+    // The person switched the hooks of one on.
+    let on = rig
+        .library
+        .update(&search.id, switch_hooks(&search, true))
+        .await
+        .unwrap();
+    let row_before = plugin_row(&rig, &search.id).await;
+    let same = rig
+        .repos
+        .add_pinned("house-search", SOURCE, SHA, Some(&search.id))
+        .await
+        .unwrap();
+    assert_eq!(same.item, on, "returned as it is, hooks as set");
+    assert_eq!(plugin_row(&rig, &search.id).await, row_before);
+
+    // Another commit: only this one moves, ends with hooks off, pinned.
+    let mut moved_files = market_files();
+    moved_files.push(("plugins/search/skills/extra/SKILL.md", SKILL));
+    serve_in_main(&rig, SHA2, &moved_files);
+    let moved = rig
+        .repos
+        .add_pinned("house-search", SOURCE, SHA2, Some(&search.id))
+        .await
+        .unwrap();
+    assert_eq!(moved.item.id, search.id);
+    let new_copy = rig.copy_path("acme-house-tools-2b3c4d5e6f1a");
+    assert_eq!(
+        moved.item.config,
+        LibraryConfig::Plugin(PluginConfig {
+            path: Path::new(&new_copy)
+                .join("plugins")
+                .join("search")
+                .to_string_lossy()
+                .into_owned(),
+            installed_id: None,
+            run_hooks: false,
+        })
+    );
+    let row = plugin_row(&rig, &search.id).await;
+    assert_eq!(row.commit, SHA2);
+    assert_eq!(row.ref_name, None);
+    assert_eq!(row.copy_path, new_copy);
+    assert_eq!(row.item_key, SEARCH);
+    // The sibling is where it was, and so is its copy.
+    let sibling = plugin_row(&rig, &mail.id).await;
+    assert_eq!(sibling.commit, SHA);
+    assert_eq!(sibling.ref_name.as_deref(), Some("main"));
+    assert_eq!(sibling.copy_path, rig.copy_path(COPY));
+    assert_eq!(
+        rig.store.get_library_item(&mail.id).await.unwrap().config,
+        mail.config
+    );
+    assert!(std::path::Path::new(&rig.copy_path(COPY)).is_dir());
+    assert!(rig.holding().is_empty());
+}
+
+#[tokio::test]
+async fn an_item_alone_on_its_copy_loses_the_old_copy_when_it_moves() {
+    let rig = Rig::new().await;
+    serve_in_main(&rig, SHA, &plugin_files());
+    let first = rig
+        .repos
+        .add_pinned("house-tools", SOURCE, SHA, None)
+        .await
+        .unwrap();
+    serve_in_main(&rig, SHA2, &plugin_files());
+    let moved = rig
+        .repos
+        .add_pinned("house-tools", SOURCE, SHA2, Some(&first.item.id))
+        .await
+        .unwrap();
+    assert_eq!(plugin_row(&rig, &moved.item.id).await.commit, SHA2);
+    assert_eq!(
+        rig.copies(),
+        vec!["acme-house-tools-2b3c4d5e6f1a".to_string()]
+    );
+    // Its own server follows the plugin to the new copy.
+    let owned = rig.store.owned_library_items(&moved.item.id).await.unwrap();
+    assert_eq!(owned.len(), 1);
+}
+
+#[tokio::test]
+async fn a_move_that_a_block_refuses_changes_nothing() {
+    let rig = Rig::new().await;
+    serve_in_main(&rig, SHA, &plugin_files());
+    let first = rig
+        .repos
+        .add_pinned("house-tools", SOURCE, SHA, None)
+        .await
+        .unwrap();
+    rig.fake.compare("acme", "house-tools", SHA2, "identical");
+    rig.fake.archive(
+        "acme",
+        "house-tools",
+        SHA2,
+        tar_gz(
+            SHA2,
+            &[
+                Entry::File("skills/s/SKILL.md", SKILL.as_bytes()),
+                Entry::Symlink("l", "skills"),
+            ],
+        ),
+    );
+    let before = rig.items().await;
+    let row = plugin_row(&rig, &first.item.id).await;
+    let err = rig
+        .repos
+        .add_pinned("house-tools", SOURCE, SHA2, Some(&first.item.id))
+        .await
+        .unwrap_err();
+    assert!(invalid_text(err).contains("link at l"));
+    assert_eq!(rig.items().await, before);
+    assert_eq!(plugin_row(&rig, &first.item.id).await, row);
+    assert_eq!(rig.names(), vec![COPY.to_string()]);
+}

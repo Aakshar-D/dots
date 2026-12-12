@@ -293,14 +293,14 @@ impl Repos {
     /// Deletes the old copy unless something stored still names it: a row (which
     /// `delete_unused_copy` checks itself), or the stored config of a sibling or of a server
     /// its plugin owns.
-    async fn delete_old_copy(&self, old: &str, siblings: &[LibraryItem]) {
+    pub(super) async fn delete_old_copy(&self, old: &str, siblings: &[LibraryItem]) {
         if !copy_is_named(&self.store, old, siblings).await {
             self.library.delete_unused_copy(old).await;
         }
     }
 
     /// The config `item` would have in the new copy, or why it cannot move.
-    async fn prepare(
+    pub(super) async fn prepare(
         &self,
         offer: &Offer,
         source: &ItemSource,
@@ -359,7 +359,7 @@ impl Repos {
     /// are brought in line), so on any failure the stored config is looked at again and, when it
     /// is no longer the old one, the old one is put back. When that cannot be done either, the
     /// item reads the new copy: its row is written for it too, and `true` says so.
-    async fn move_one(
+    pub(super) async fn move_one(
         &self,
         source: &ItemSource,
         item: &LibraryItem,
