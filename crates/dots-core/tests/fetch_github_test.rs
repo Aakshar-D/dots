@@ -89,6 +89,72 @@ async fn a_tree_link_tries_the_longest_ref_first() {
 }
 
 #[tokio::test]
+async fn an_empty_repository_is_named() {
+    // GitHub answers a ref of an empty repository with 409.
+    let fake = FakeGitHub::start().await;
+    fake.repo("acme", "house-tools", "main");
+    fake.fail("/repos/acme/house-tools/git/ref/heads/main", 409, &[]);
+    let err = client(&fake)
+        .resolve(&link(LinkAt::Head))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, Error::NotFound(ref m) if m == "This repository is empty."),
+        "{err:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_ref_github_cannot_process_is_not_a_ref() {
+    // A 422 on one candidate: the shorter one is tried next.
+    let fake = FakeGitHub::start().await;
+    fake.repo("acme", "house-tools", "main");
+    fake.branch("acme", "house-tools", "feat", SHA);
+    fake.fail("/repos/acme/house-tools/git/ref/heads/feat/x", 422, &[]);
+    let got = client(&fake)
+        .resolve(&link(LinkAt::Tree("feat/x".into())))
+        .await
+        .unwrap();
+    assert_eq!(got.ref_name.as_deref(), Some("feat"));
+    assert_eq!(got.folder, "x");
+}
+
+#[tokio::test]
+async fn an_answer_is_read_to_1_mib_at_most() {
+    // 2 MiB of JSON for the repository, sent without a length.
+    let fake = FakeGitHub::start().await;
+    let big = format!(
+        r#"{{"default_branch":"main","pad":"{}"}}"#,
+        "x".repeat(2 * 1024 * 1024)
+    );
+    fake.body("/repos/acme/house-tools", big.into_bytes());
+    fake.branch("acme", "house-tools", "main", SHA);
+    let err = client(&fake)
+        .resolve(&link(LinkAt::Head))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, Error::Other(ref m) if m.contains("cannot read")),
+        "{err:?}"
+    );
+    // A commit id answer is 40 hex: 2 MiB of it is not read either.
+    let fake = FakeGitHub::start().await;
+    fake.repo("acme", "house-tools", "main");
+    fake.body(
+        "/repos/acme/house-tools/commits/0123456",
+        "0".repeat(2 * 1024 * 1024).into_bytes(),
+    );
+    let err = client(&fake)
+        .resolve(&link(LinkAt::Commit("0123456".into())))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, Error::Other(ref m) if m.contains("cannot read")),
+        "{err:?}"
+    );
+}
+
+#[tokio::test]
 async fn at_most_six_refs_are_tried() {
     let fake = FakeGitHub::start().await;
     fake.repo("acme", "house-tools", "main");

@@ -45,6 +45,8 @@ struct Fake {
     /// Paths answered with a fixed status and headers, before anything else.
     fails: HashMap<String, (u16, Vec<(String, String)>)>,
     redirects: HashMap<String, String>,
+    /// Paths answered 200 with these bytes, streamed.
+    bodies: HashMap<String, Vec<u8>>,
     seen: Vec<String>,
 }
 
@@ -240,6 +242,12 @@ impl FakeGitHub {
         self
     }
 
+    /// Every request to `path` answers 200 with `bytes`, sent chunked with no length.
+    pub fn body(&self, path: &str, bytes: Vec<u8>) -> &Self {
+        self.fake().bodies.insert(path.to_string(), bytes);
+        self
+    }
+
     /// Every request to `path` answers 302 to `to` (an absolute URL or a path).
     pub fn redirect(&self, path: &str, to: &str) -> &Self {
         self.fake()
@@ -307,6 +315,9 @@ async fn handle(
     fake.seen.push(line);
     if let Some((status, extra)) = fake.fails.get(&path) {
         return reply(*status, extra, b"{}".to_vec());
+    }
+    if let Some(bytes) = fake.bodies.get(&path) {
+        return streamed(bytes, false);
     }
     if let Some(to) = fake.redirects.get(&path) {
         return reply(302, &[("location".to_string(), to.clone())], Vec::new());

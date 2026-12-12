@@ -29,6 +29,11 @@ const MAX_TAG_HOPS: usize = 3;
 const NO_COMMIT_TAG: &str = "This tag does not lead to a commit Sage can read";
 const RESOLVE_TIMEOUT: Duration = Duration::from_secs(30);
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(120);
+const CANNOT_READ: &str = "GitHub answered with something Sage cannot read";
+/// The most of an API answer that is read; a longer one is refused while it arrives.
+const ANSWER_MAX: usize = 1024 * 1024;
+/// The most of a commit id answer (`application/vnd.github.sha`) that is read.
+const SHA_ANSWER_MAX: usize = 128;
 
 /// A link made exact: one commit of one repository, and the folder the link names.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -324,9 +329,17 @@ impl GitHub {
             encode(repo, false),
             encoded.join("/")
         );
-        let Some(body) = self.json_or_none(&url).await? else {
-            return Ok(None);
-        };
+        let response = self.get(&url, None, RESOLVE_TIMEOUT).await?;
+        match response.status() {
+            // 422: GitHub cannot take this as a ref name; the next candidate is tried.
+            StatusCode::NOT_FOUND | StatusCode::UNPROCESSABLE_ENTITY => return Ok(None),
+            // 409: the repository has no commit at all.
+            StatusCode::CONFLICT => {
+                return Err(Error::NotFound("This repository is empty.".to_string()))
+            }
+            _ => {}
+        }
+        let body = json_of(check(response)?).await?;
         // The answer must be for exactly the ref asked about.
         if body.get("ref").and_then(Value::as_str) != Some(&format!("refs/{kind}/{name}")) {
             return Ok(None);
@@ -392,11 +405,8 @@ impl GitHub {
         ) {
             return Ok(None);
         }
-        let response = check(response)?;
-        let text = response
-            .text()
-            .await
-            .map_err(|_| Error::Other(UNREACHABLE.to_string()))?;
+        let bytes = bounded(check(response)?, SHA_ANSWER_MAX).await?;
+        let text = String::from_utf8_lossy(&bytes);
         let sha = text.trim();
         if !is_sha(sha) {
             return Err(Error::Other(
@@ -407,10 +417,7 @@ impl GitHub {
     }
 
     async fn json(&self, url: &str) -> Result<Value> {
-        let response = check(self.get(url, None, RESOLVE_TIMEOUT).await?)?;
-        response.json::<Value>().await.map_err(|_| {
-            Error::Other("GitHub answered with something Sage cannot read".to_string())
-        })
+        json_of(check(self.get(url, None, RESOLVE_TIMEOUT).await?)?).await
     }
 
     /// Like `json`, but a 404 is `None`.
@@ -419,10 +426,7 @@ impl GitHub {
         if response.status() == StatusCode::NOT_FOUND {
             return Ok(None);
         }
-        let response = check(response)?;
-        response.json::<Value>().await.map(Some).map_err(|_| {
-            Error::Other("GitHub answered with something Sage cannot read".to_string())
-        })
+        json_of(check(response)?).await.map(Some)
     }
 
     async fn default_branch(&self, owner: &str, repo: &str) -> Result<String> {
@@ -527,6 +531,33 @@ pub(crate) fn megabytes(cap: u64) -> String {
     } else {
         format!("{} MB", cap.div_ceil(1_000_000))
     }
+}
+
+/// The body of `response`, refused once it is longer than `max` bytes: by its length before any
+/// byte, or as it arrives.
+async fn bounded(mut response: Response, max: usize) -> Result<Vec<u8>> {
+    let too_long = || Error::Other(CANNOT_READ.to_string());
+    if response.content_length().is_some_and(|n| n > max as u64) {
+        return Err(too_long());
+    }
+    let mut out = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|_| Error::Other(UNREACHABLE.to_string()))?
+    {
+        if out.len() + chunk.len() > max {
+            return Err(too_long());
+        }
+        out.extend_from_slice(&chunk);
+    }
+    Ok(out)
+}
+
+/// The JSON body of an API answer, `ANSWER_MAX` bytes at most.
+async fn json_of(response: Response) -> Result<Value> {
+    let bytes = bounded(response, ANSWER_MAX).await?;
+    serde_json::from_slice(&bytes).map_err(|_| Error::Other(CANNOT_READ.to_string()))
 }
 
 /// An answer that is not a success, as an error for a person to read.
